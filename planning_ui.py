@@ -18,6 +18,9 @@ from calc_dkva import (
     free_fall_distance,
     launch_entry_headings,
     launch_segment_specs,
+    max_blocks,
+    max_dispersion,
+    max_interval,
     magnetic_to_true_azimuth,
     mean_wind,
     navigation_axis_magnetic,
@@ -569,6 +572,35 @@ def _ps_records_for_geometry(
     return records
 
 
+def _magnetic_wind_text(magnetic_direction, speed_kt):
+    speed = f"{speed_kt:.1f}".replace(".", ",")
+    return f"{magnetic_direction:03.0f}° M · {speed} kt"
+
+
+def _render_max_dispersion(launch_type, va_m, safety_m, dispersion_m, blocks,
+                           interval_s, aircraft_speed_ms):
+    dispersion_max = max_dispersion(launch_type, va_m, safety_m)
+    blocks_max = max_blocks(dispersion_max, interval_s, aircraft_speed_ms)
+    interval_max = max_interval(dispersion_max, blocks, aircraft_speed_ms)
+    columns = st.columns(3)
+    columns[0].metric("Dispersão máxima admissível", f"{math.floor(dispersion_max)} m")
+    columns[1].metric("NB máximo (I atual)", "—" if blocks_max is None else str(blocks_max))
+    columns[2].metric(
+        "I máximo (NB atual)",
+        "—" if interval_max is None else f"{interval_max:.1f}".replace(".", ",") + " s",
+    )
+    st.caption(
+        f"Dispersão máxima — {launch_type}: modelo de apoio — validar com o MSL. "
+        "Considera os segmentos calculados, sem as edições manuais."
+    )
+    if dispersion_m > dispersion_max:
+        st.warning(
+            f"Dispersão planejada ({dispersion_m:.0f} m) acima da máxima admissível "
+            f"({math.floor(dispersion_max)} m): há saltadores que abririam a sotavento "
+            "do alvo ou fora do alcance do velame."
+        )
+
+
 def _geometry_table(segments):
     rows = []
     for segment in segments:
@@ -648,7 +680,6 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
         parachute = st.selectbox(
             "Paraquedas",
             parachute_names,
-            index=selected_parachute_index,
             key="dkva_parachute",
         )
 
@@ -898,13 +929,13 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
     metrics[2].metric("Dispersão total", f"{dispersion_full:.0f} m")
     metrics[3].metric("Arrasto", f"{drag_m:.0f} m")
     direction_columns = st.columns(4)
-    direction_columns[0].metric(
-        "Vento médio — velame (V/M)",
-        f"{va_direction:.0f}° / {va_direction_magnetic:03.0f}°",
+    direction_columns[0].container(key="dkva_wind_va").metric(
+        "Vento resultante — velame aberto",
+        _magnetic_wind_text(va_direction_magnetic, va_summary["speed_kt"]),
     )
-    direction_columns[1].metric(
-        "Vento médio — queda livre (V/M)",
-        f"{ql_direction:.0f}° / {ql_direction_magnetic:03.0f}°",
+    direction_columns[1].container(key="dkva_wind_ql").metric(
+        "Vento resultante — queda livre",
+        _magnetic_wind_text(ql_direction_magnetic, ql_summary["speed_kt"]),
     )
     direction_columns[2].metric(
         "Vento superfície — de onde vem (V/M)",
@@ -929,6 +960,9 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
     axis_columns[0].metric("Eixo de navegação (mag)", f"{navigation_magnetic:03.0f}°")
     axis_columns[1].metric(f"Proa de entrada (mag) — {launch_type}", entry_text)
     axis_columns[2].metric("Declinação aplicada", f"{declination:+.1f}°")
+    _render_max_dispersion(
+        launch_type, va_m, margin_m, dispersion_full, blocks, interval, aircraft_speed
+    )
     st.write({
         "Contra-azimute VA": f"{opposite_azimuth(va_direction):.0f}°",
         "Perpendiculares BC": f"{normalize_azimuth(va_direction + 90):03.0f}° / {normalize_azimuth(va_direction - 90):03.0f}°",

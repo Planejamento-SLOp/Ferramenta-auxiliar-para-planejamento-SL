@@ -1,9 +1,11 @@
-from math import ceil, floor, radians, sin, cos, atan2, degrees, isfinite
+from math import ceil, floor, radians, sin, cos, atan2, degrees, isfinite, sqrt
 from geographiclib.geodesic import Geodesic
 
 
 VA_HEADWIND_FACTOR = 0.75
 FREE_FALL_K = 3.0
+INTERVAL_STEP_S = 0.5
+REACH_TOLERANCE_M = 1.0  # composicao de geodesicas
 
 
 CANOPY_CATALOG = [
@@ -440,3 +442,65 @@ def calculate_launch_geometry(lat, lon, specs, overrides=None):
             "end_coord": end,
         })
     return segments, anchors
+
+
+# --- Dispersao maxima admissivel -------------------------------------------
+# MODELO DE APOIO, validar com o MSL. Nao e formula da planilha nem doutrina.
+# Alcance: um ponto de abertura alcanca o alvo se nao estiver a sotavento dele
+# e se a distancia ate o alvo nao passar do VA da planilha (contra o vento, 0,75).
+
+
+def max_dispersion(launch_type, va_m, safety_m=0):
+    """Dispersao total (NB x I x Vel) maxima, em metros."""
+    if launch_type in ("Nariz", "Cauda"):
+        return float(va_m)
+    if launch_type == "Boca do Cone":
+        center_m = va_m - safety_m  # centro da linha de aberturas, a barlavento
+        if center_m < 0:
+            return 0.0
+        return 2.0 * sqrt(max(va_m ** 2 - center_m ** 2, 0.0))
+    raise ValueError("Tipo de lancamento desconhecido")
+
+
+def max_blocks(dispersion_max_m, interval_s, aircraft_speed_ms):
+    if interval_s <= 0 or aircraft_speed_ms <= 0:
+        return None
+    return int(floor(dispersion_max_m / (interval_s * aircraft_speed_ms) + 1e-9))
+
+
+def max_interval(dispersion_max_m, blocks, aircraft_speed_ms):
+    if blocks <= 0 or aircraft_speed_ms <= 0:
+        return None
+    seconds = dispersion_max_m / (blocks * aircraft_speed_ms)
+    return floor(seconds / INTERVAL_STEP_S + 1e-9) * INTERVAL_STEP_S
+
+
+def jumper_opening_points(lat, lon, launch_type, va_m, ql_m, va_az, ql_az,
+                          dispersion_m, drag_m, safety_m=0, jumpers=2):
+    """Pontos de abertura da coluna: saida + arrasto da aeronave + deriva da QL."""
+    if jumpers < 2:
+        raise ValueError("A coluna precisa de pelo menos o primeiro e o ultimo saltador")
+    specs = launch_segment_specs(
+        launch_type, va_m, ql_m, va_az, ql_az, dispersion_m, drag_m, safety_m
+    )
+    _, anchors = calculate_launch_geometry(lat, lon, specs)
+    if launch_type == "Boca do Cone":
+        # PS 1 em va+270 e PS 2 em va+90, ambos voando para o centro.
+        runs = [("drag_1", va_az + 90, dispersion_m / 2), ("drag_2", va_az + 270, dispersion_m / 2)]
+    else:
+        heading = va_az if launch_type == "Nariz" else va_az + 180
+        runs = [("drag", heading, dispersion_m)]
+
+    points = []
+    for ps_id, heading, length_m in runs:
+        for index in range(jumpers):
+            exit_point = destination(*anchors[ps_id], length_m * index / (jumpers - 1), heading)
+            thrown = destination(*exit_point, drag_m, heading)
+            points.append(destination(*thrown, ql_m, opposite_azimuth(ql_az)))
+    return points
+
+
+def opening_within_reach(lat, lon, opening, va_m, va_az, tolerance_m=REACH_TOLERANCE_M):
+    azimuth, distance_m = azimuth_and_distance(lat, lon, *opening)
+    upwind_m = distance_m * cos(radians(azimuth - va_az))
+    return upwind_m >= -tolerance_m and distance_m <= va_m + tolerance_m

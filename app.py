@@ -1351,9 +1351,6 @@ elif aba_ativa == "Planejamento / Windgram":
             "Personalizado / Outro": None,
             "ZL AFONSOS": {"lat": -22.871642, "lon": -43.381392},
             "Base Avç SL-Resende": {"lat": -22.475264, "lon": -44.477178},
-            "Itograss": {"lat": -16.479218, "lon": -49.226422},
-            "Skydive Cerrado": {"lat": -16.362042, "lon": -48.928371},
-            "ZL COpEsp": {"lat": -16.615313, "lon": -49.226913},
         }
         
         zl_selecionada = st.selectbox(

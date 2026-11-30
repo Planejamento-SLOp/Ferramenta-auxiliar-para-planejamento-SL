@@ -543,3 +543,21 @@ pre {
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Cards de vento resultante: texto inteiro, sem reticencias. */
+.st-key-dkva_wind_va [data-testid="stMetric"] *,
+.st-key-dkva_wind_ql [data-testid="stMetric"] * {
+  white-space: normal !important;
+  text-overflow: clip !important;
+}
+
+.st-key-dkva_wind_va [data-testid="stMetricValue"],
+.st-key-dkva_wind_ql [data-testid="stMetricValue"] {
+  font-size: 1.4rem;
+  line-height: 2.75rem;
+}
+
+.st-key-dkva_wind_va [data-testid="stMetric"],
+.st-key-dkva_wind_ql [data-testid="stMetric"] {
+  min-height: 6.6rem;
+}
