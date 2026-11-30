@@ -9,6 +9,7 @@ from streamlit_folium import st_folium
 from calc_dkva import (
     AIRCRAFT,
     CANOPY_CATALOG,
+    VA_HEADWIND_FACTOR,
     azimuth_and_distance,
     calculate_launch_geometry,
     coordinate_to_gms,
@@ -24,6 +25,7 @@ from calc_dkva import (
     opposite_azimuth,
     one_minute_out,
     round_heading_to_five,
+    safety_margin,
     true_to_magnetic_azimuth,
     va_distance,
     va_sensitivity,
@@ -152,8 +154,8 @@ def _migrate_legacy_canopy_catalog(frame):
             old_source = str(migrated.at[index, "Fonte"])
             old_glide = str(migrated.at[index, "G"]).strip().replace(",", ".")
             if (
-                old_glide == "3.2"
-                and "G da planilha mantido como referência de cálculo" in old_source
+                old_glide == "3.5"
+                and "G=3.2 substituído por G=3.5" in old_source
             ):
                 migrated.at[index, "G"] = f"{canopy['glide']:g}"
                 migrated.at[index, "Fonte"] = canopy["source"]
@@ -168,8 +170,8 @@ def _render_canopy_catalog_editor():
         "não foi localizada definição CSL pública. Valores sem fonte permanecem [A CONFIRMAR]."
     )
     st.caption(
-        "VP 300: base de cálculo G=3.5 e área de 372 ft² conforme a imagem 3; "
-        "a planilha anterior indicava G=3.2."
+        "VP 300: V=23.69 kt e G=3.20 conforme a aba Parachutes da planilha; "
+        "área de 372 ft² conforme a imagem 3."
     )
     existing = st.session_state.get(CANOPY_DATA_KEY)
     if not isinstance(existing, pd.DataFrame):
@@ -280,14 +282,68 @@ def _segment_defaults(launch_type, va_m, ql_m, va_dir, ql_dir, dispersion, drag,
     )
 
 
-def _overrides_from_editor(editor_frame):
-    return {
-        row["segment_id"]: {
-            "distance_m": float(row["distance_m"]),
-            "azimuth": float(row["azimuth_deg"]),
-        }
-        for _, row in editor_frame.iterrows()
+def _overrides_from_editor(editor_frame, specs):
+    """Keep only values the MSL changed in the editor.
+
+    Unchanged rows must follow the recalculated defaults; storing every row
+    froze VA, QL, dispersion and drag at the first values shown, so a new
+    NB/I, aircraft or wind was displayed in the metrics but not plotted.
+    """
+    defaults = {spec["id"]: spec for spec in specs}
+    overrides = {}
+    for _, row in editor_frame.iterrows():
+        spec = defaults.get(row["segment_id"])
+        if spec is None:
+            continue
+        changed = {}
+        distance = float(row["distance_m"])
+        azimuth = normalize_azimuth(float(row["azimuth_deg"]))
+        if not math.isclose(distance, float(spec["distance_m"]), abs_tol=1e-6):
+            changed["distance_m"] = distance
+        if not math.isclose(azimuth, normalize_azimuth(spec["azimuth"]), abs_tol=1e-6):
+            changed["azimuth"] = azimuth
+        if changed:
+            overrides[row["segment_id"]] = changed
+    return overrides
+
+
+def _migrate_legacy_segment_overrides(overrides, va_direction):
+    migrated = dict(overrides)
+    va_azimuth = normalize_azimuth(va_direction)
+    opposite_va = opposite_azimuth(va_azimuth)
+    # Previous defaults that pointed the segments the wrong way.
+    old_defaults = {
+        "Nariz": {"dispersion": va_azimuth},
+        "Cauda": {"drag": opposite_va, "last_drag": opposite_va},
+        "Boca do Cone": {
+            "half_1": normalize_azimuth(va_azimuth + 90),
+            "half_2": normalize_azimuth(va_azimuth + 270),
+        },
     }
+    new_defaults = {
+        "Nariz": {"dispersion": opposite_va},
+        "Cauda": {"drag": va_azimuth, "last_drag": va_azimuth},
+        "Boca do Cone": {
+            "half_1": normalize_azimuth(va_azimuth + 270),
+            "half_2": normalize_azimuth(va_azimuth + 90),
+        },
+    }
+
+    for launch_type, segment_defaults in old_defaults.items():
+        old_segments = migrated.get(launch_type)
+        if not isinstance(old_segments, dict):
+            continue
+        migrated_segments = dict(old_segments)
+        for segment_id, old_azimuth in segment_defaults.items():
+            saved = migrated_segments.get(segment_id)
+            if not isinstance(saved, dict) or "azimuth" not in saved:
+                continue
+            if normalize_azimuth(float(saved["azimuth"])) == old_azimuth:
+                updated = dict(saved)
+                updated["azimuth"] = new_defaults[launch_type][segment_id]
+                migrated_segments[segment_id] = updated
+        migrated[launch_type] = migrated_segments
+    return migrated
 
 
 def _ps_description(point, direction_context):
@@ -627,13 +683,14 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
             key="dkva_min_over_target",
         )
     with c10:
-        margin_factor = st.number_input(
+        st.number_input(
             "Fator de margem",
             min_value=0.0,
             max_value=1.5,
-            value=0.75,
+            value=VA_HEADWIND_FACTOR,
             step=0.05,
             key="dkva_margin_factor",
+            disabled=True,
             help="0,75 aplica a margem de 25% indicada na planilha.",
         )
 
@@ -713,26 +770,24 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
                 f"**{summary['arithmetic_direction']:.0f}° / {magnetic_direction:03.0f}°**"
             )
             if summary["crosses_north"]:
-                st.warning("Camadas cruzam o norte: a média aritmética foi substituída pela média circular.")
+                st.warning(
+                    "A planilha usa média aritmética; ventos próximos de 360°/0° "
+                    "podem produzir uma direção média divergente."
+                )
 
     try:
-        va_m = va_distance(
+        va_headwind_m = va_distance(
             command_ft,
             minimum_over_target,
             va_summary["speed_kt"],
             va_speed,
             glide,
-            margin_factor,
+            VA_HEADWIND_FACTOR,
         )
         ql_m = free_fall_distance(
             ql_summary["speed_kt"],
             launch_ft,
             command_ft,
-        )
-        dispersion_full = dispersion_distance(
-            int(st.session_state.get("nb_dkva", 7)),
-            float(st.session_state.get("ib_dkva", 3.0)),
-            70.0,
         )
     except ValueError as exc:
         st.error(str(exc))
@@ -789,6 +844,9 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
     st.session_state.ae_dkva = aircraft
     st.session_state.declinacao_usada = declination
     dispersion_full = dispersion_distance(blocks, interval, aircraft_speed)
+    # HALO!I22 = VA_Nariz!B26 for every launch type (reference KMZ files use
+    # the same VA line for Nariz, Cauda and Boca do Cone).
+    va_m = va_headwind_m
 
     try:
         margin_rules_default = pd.DataFrame([
@@ -797,13 +855,14 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
             {"Até (m)": 3000, "Margem (m)": 800},
             {"Até (m)": 4000, "Margem (m)": 1000},
         ])
-        with st.expander("Tabela editável de margem de segurança Boca do Cone"):
+        with st.expander("Tabela de margem de segurança Boca do Cone"):
             margin_rules = st.data_editor(
                 margin_rules_default,
                 hide_index=True,
                 use_container_width=True,
                 num_rows="fixed",
                 key="dkva_margin_rules",
+                disabled=True,
             )
         thresholds = margin_rules["Até (m)"].astype(float).tolist()
         if thresholds != sorted(thresholds) or len(set(thresholds)) != len(thresholds):
@@ -812,11 +871,7 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
         if any(float(value) < 0 for value in margin_rules["Margem (m)"]):
             st.error("A margem de segurança não pode ser negativa.")
             return
-        margin_m = None
-        for _, row in margin_rules.iterrows():
-            if va_m < float(row["Até (m)"]):
-                margin_m = float(row["Margem (m)"])
-                break
+        margin_m = safety_margin(va_headwind_m)
     except (ValueError, KeyError) as exc:
         st.error(f"Tabela de margem inválida: {exc}")
         return
@@ -895,10 +950,7 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
         )
 
     try:
-        if launch_type == "Boca do Cone" and margin_m is None:
-            st.error("Velame aberto fora da tabela de margem: cálculo Boca do Cone bloqueado; decisão do MSL necessária.")
-            return
-        margin_for_specs = margin_m if margin_m is not None else 0
+        margin_for_specs = margin_m
         specs = _segment_defaults(
             launch_type,
             va_m,
@@ -912,8 +964,12 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
     except ValueError as exc:
         st.error(str(exc))
         return
-    all_overrides = dict(st.session_state.get("dkva_segment_overrides", {}))
+    all_overrides = _migrate_legacy_segment_overrides(
+        dict(st.session_state.get("dkva_segment_overrides", {})),
+        va_direction,
+    )
     editor_key = f"dkva_segments_editor_{launch_type}"
+    # Only MSL edits are stored, so recalculated defaults reach the plot.
     saved_for_type = all_overrides.get(launch_type, {})
     editor_initial = pd.DataFrame([
         {
@@ -936,7 +992,7 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
                 "distance_m": st.column_config.NumberColumn("Comprimento (m)", min_value=0.0, step=10.0),
             },
         )
-    current_overrides = _overrides_from_editor(edited)
+    current_overrides = _overrides_from_editor(edited, specs)
     all_overrides[launch_type] = current_overrides
     st.session_state.dkva_segment_overrides = all_overrides
 
@@ -944,11 +1000,9 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
     lon = float(st.session_state.get("lon", 0.0))
     all_geometries = {}
     for kind in LAUNCH_TYPES:
-        if kind == "Boca do Cone" and margin_m is None:
-            continue
         kind_specs = _segment_defaults(
             kind,
-            va_m,
+            va_headwind_m,
             ql_m,
             va_direction,
             ql_direction,
@@ -1123,10 +1177,7 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
             key="download_kmz_all_launches",
         )
     else:
-        st.info(
-            "O KMZ combinado depende das três geometrias. Boca do Cone permanece "
-            "bloqueado até que a margem de segurança esteja definida."
-        )
+        st.info("Não foi possível compor o KMZ com todas as geometrias.")
     st.caption("A reta do 1' fora ao PS usa a cor magenta no KMZ.")
     kmz_columns = st.columns(3)
     for column, kind in zip(kmz_columns, LAUNCH_TYPES):

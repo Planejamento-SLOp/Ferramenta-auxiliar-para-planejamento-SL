@@ -2,6 +2,10 @@ from math import ceil, floor, radians, sin, cos, atan2, degrees, isfinite
 from geographiclib.geodesic import Geodesic
 
 
+VA_HEADWIND_FACTOR = 0.75
+FREE_FALL_K = 3.0
+
+
 CANOPY_CATALOG = [
     {
         "model": "Scorpion 190",
@@ -60,11 +64,10 @@ CANOPY_CATALOG = [
         "team_label": "OPERACIONAL VP 300",
         "size_ft2": 372,
         "speed_kt": 23.69,
-        "glide": 3.5,
+        "glide": 3.2,
         "source": (
-            "Imagem 3 fornecida pelo usuário: 372 ft² e G=3.5; "
-            "Planilha PS ATLZ.xlsx, aba Parachutes: V=23.69 kt "
-            "(G=3.2 substituído por G=3.5 conforme orientação do usuário)"
+            "Imagem 3 fornecida pelo usuário: 372 ft²; "
+            "Planilha PS ATLZ.xlsx, aba Parachutes: V=23.69 kt e G=3.20"
         ),
         "source_url": "",
         "consulted_on": "2026-11-22",
@@ -118,26 +121,39 @@ def magnetic_to_true_azimuth(magnetic_azimuth, declination):
 
 
 def navigation_axis_magnetic(canopy_direction_true, declination):
-    return true_to_magnetic_azimuth(
-        opposite_azimuth(canopy_direction_true),
-        declination,
-    )
+    """HALO!M35 with the app's signed declination (West negative).
+
+    The spreadsheet types the West declination as a positive number (N22) and
+    adds it; the app stores the WMM sign (West negative), so N22 == -declination.
+    As in M35, the result is not wrapped after the declination is applied.
+    """
+    return opposite_azimuth(canopy_direction_true) - float(declination)
 
 
 def round_heading_to_five(azimuth):
-    return int(round(float(azimuth) / 5.0) * 5) % 360
+    normalized = normalize_azimuth(azimuth)
+    return int(floor(normalized / 5.0 + 0.5) * 5) % 360
 
 
 def launch_entry_headings(canopy_direction_true, declination):
-    nose = round_heading_to_five(
-        true_to_magnetic_azimuth(canopy_direction_true, declination)
-    )
+    """HALO!M31:M34 with the app's signed declination (West negative).
+
+    Magnetic = true - declination, the same convention used by
+    true_to_magnetic_azimuth and inverted by one_minute_out, so the plotted
+    1' fora line stays on the launch axis.
+    """
+    nose_raw = float(canopy_direction_true) - float(declination)
+    if nose_raw > 360:
+        nose_raw -= 360
+    nose = round_heading_to_five(nose_raw)
+    tail = round_heading_to_five(nose + 180)
+    boca_1 = round_heading_to_five(nose + 90)
     return {
         "Nariz": [nose],
-        "Cauda": [opposite_azimuth(nose)],
+        "Cauda": [tail],
         "Boca do Cone": [
-            normalize_azimuth(nose + 90),
-            normalize_azimuth(nose - 90),
+            boca_1,
+            round_heading_to_five(boca_1 + 180),
         ],
     }
 
@@ -146,7 +162,7 @@ def arithmetic_mean(values):
     values = [float(value) for value in values]
     if not values:
         raise ValueError("Lista vazia para media aritmetica")
-    return round(sum(values) / len(values))
+    return int(floor(sum(values) / len(values) + 0.5))
 
 
 def circular_mean(directions):
@@ -164,16 +180,28 @@ def mean_wind(directions, speeds):
     arithmetic_direction = arithmetic_mean(directions)
     circular_direction = circular_mean(directions)
     crosses_north = min(directions) < 20 and max(directions) > 340
+    spreadsheet_direction = (
+        arithmetic_direction - 360
+        if arithmetic_direction > 360
+        else arithmetic_direction
+    )
     return {
         "speed_kt": sum(float(value) for value in speeds) / len(speeds),
-        "arithmetic_direction": circular_direction if crosses_north else arithmetic_direction,
+        "arithmetic_direction": spreadsheet_direction,
         "raw_arithmetic_direction": arithmetic_direction,
         "circular_direction": circular_direction,
         "crosses_north": crosses_north,
     }
 
 
-def va_distance(opening_ft, minimum_ft, wind_kt, parachute_speed_kt, glide_ratio, margin_factor=0.75):
+def va_distance(
+    opening_ft,
+    minimum_ft,
+    wind_kt,
+    parachute_speed_kt,
+    glide_ratio,
+    margin_factor=VA_HEADWIND_FACTOR,
+):
     """Return canopy drift in meters using the user's spreadsheet conversion."""
     if glide_ratio <= 0:
         raise ValueError("Razao de planeio deve ser maior que zero")
@@ -190,14 +218,31 @@ def va_distance(opening_ft, minimum_ft, wind_kt, parachute_speed_kt, glide_ratio
         * 0.3048
         * margin_factor
     )
-    return round(distance_m)
+    return round(distance_m, 1)
 
 
-def free_fall_distance(wind_kt, launch_ft, command_ft, k=3.0):
+def va_tailwind_distance(opening_ft, minimum_ft, wind_kt, parachute_speed_kt, glide_ratio):
+    """Return canopy drift with the wind, without the spreadsheet's 0.75 factor."""
+    if glide_ratio <= 0:
+        raise ValueError("Razao de planeio deve ser maior que zero")
+    delta_h_ft = opening_ft - minimum_ft
+    if delta_h_ft < 0:
+        raise ValueError("Altura de abertura menor que a altura minima sobre o alvo")
+    vertical_speed_fps = parachute_speed_kt * 1.68781 / glide_ratio
+    distance_m = (
+        (delta_h_ft / vertical_speed_fps)
+        * (parachute_speed_kt + wind_kt)
+        * 1.68781
+        * 0.3048
+    )
+    return round(distance_m, 1)
+
+
+def free_fall_distance(wind_kt, launch_ft, command_ft, k=FREE_FALL_K):
     if launch_ft < command_ft:
         raise ValueError("Altura de lancamento menor que a altura de comandamento")
     a_kft = (launch_ft - command_ft) / 1000.0
-    return round(k * wind_kt * a_kft)
+    return round(k * wind_kt * a_kft, 2)
 
 
 def dispersion_distance(blocks, interval_s, aircraft_speed_ms):
@@ -213,7 +258,7 @@ def safety_margin(distance_va_m):
         return 800
     if distance_va_m < 4000:
         return 1000
-    raise ValueError("Velame >= 4000 m: margem de seguranca requer decisao do MSL")
+    return 0
 
 
 def destination(lat, lon, distance_m, azimuth):
@@ -313,7 +358,10 @@ def va_sensitivity(opening_ft, minimum_ft, parachute_speed_kt, glide_ratio):
     result = []
     for wind_kt in range(21):
         scale = (delta_h_ft / vertical_speed_fps) * 1.68781 * 0.3048
-        headwind = round(scale * (parachute_speed_kt - wind_kt))
+        headwind = round(
+            scale * (parachute_speed_kt - wind_kt) * VA_HEADWIND_FACTOR,
+            1,
+        )
         tailwind = round(scale * (parachute_speed_kt + wind_kt))
         result.append({
             "Vento (kt)": wind_kt,
@@ -325,39 +373,47 @@ def va_sensitivity(opening_ft, minimum_ft, parachute_speed_kt, glide_ratio):
 
 def launch_segment_specs(launch_type, va_m, ql_m, va_az, ql_az, dispersion_m,
                          drag_m, safety_m=None):
-    """Build ordered segment definitions with anchor references for one launch geometry."""
+    """Build the Google Earth sequence of the SLOp memento and reference KMZ files.
+
+    Nariz: target -> VA -> QL -> dispersion and drag along the VA back-azimuth
+    (HALO: PS = PSP - Arrasto); "Limite" = QL end + drag on the same axis.
+    Cauda: target -> VA -> QL -> drag parallel to VA, same sense
+    (HALO: PS = PSP + Arrasto); "Limite" = QL of the last man from the target
+    + drag parallel to VA. No margin and no dispersion line.
+    Boca do Cone: target -> VA -> QL -> safety margin on the VA back-azimuth ->
+    half dispersion + drag to each side. PS 1 lies on HALO!N27 (VA - 90) and
+    is entered with M33 (towards VA + 90); PS 2 lies on N25 (VA + 90) and is
+    entered with M34.
+    """
     va_az = normalize_azimuth(va_az)
     ql_az = normalize_azimuth(ql_az)
     opposite_va = opposite_azimuth(va_az)
+    safety_m = 0 if safety_m is None else safety_m
+    common = [
+        {"id": "va", "name": "VELAME ABERTO", "start": "target", "distance_m": va_m, "azimuth": va_az, "style": "velame"},
+        {"id": "ql", "name": "QUEDA LIVRE", "start": "va", "distance_m": ql_m, "azimuth": ql_az, "style": "queda"},
+    ]
     if launch_type == "Nariz":
-        return [
-            {"id": "va", "name": "VELAME ABERTO", "start": "target", "distance_m": va_m, "azimuth": va_az, "style": "velame"},
-            {"id": "ql", "name": "QUEDA LIVRE", "start": "va", "distance_m": ql_m, "azimuth": ql_az, "style": "queda"},
+        return common + [
             {"id": "dispersion", "name": "Dispersão", "start": "ql", "distance_m": dispersion_m, "azimuth": opposite_va, "style": "dispersao"},
             {"id": "drag", "name": "Arrasto", "start": "dispersion", "distance_m": drag_m, "azimuth": opposite_va, "style": "arrasto"},
-            {"id": "limit", "name": "Limite", "start": "ql", "distance_m": drag_m, "azimuth": opposite_va, "style": "arrasto"},
+            {"id": "limit", "name": "LIMITE DE LANÇAMENTO", "start": "ql", "distance_m": drag_m, "azimuth": opposite_va, "style": "arrasto"},
         ]
     if launch_type == "Cauda":
-        return [
-            {"id": "va", "name": "VELAME ABERTO", "start": "target", "distance_m": va_m, "azimuth": va_az, "style": "velame"},
-            {"id": "ql", "name": "QUEDA LIVRE", "start": "va", "distance_m": ql_m, "azimuth": ql_az, "style": "queda"},
+        return common + [
             {"id": "drag", "name": "Arrasto", "start": "ql", "distance_m": drag_m, "azimuth": va_az, "style": "arrasto"},
             {"id": "last_ql", "name": "QUEDA LIVRE ÚLTIMO HOMEM", "start": "target", "distance_m": ql_m, "azimuth": ql_az, "style": "queda"},
             {"id": "last_drag", "name": "Arrasto limite cauda", "start": "last_ql", "distance_m": drag_m, "azimuth": va_az, "style": "arrasto"},
         ]
     if launch_type == "Boca do Cone":
-        if safety_m is None:
-            raise ValueError("Margem de seguranca nao configurada")
-        azimuth_1 = normalize_azimuth(opposite_va + 90)
-        azimuth_2 = normalize_azimuth(opposite_va - 90)
-        return [
-            {"id": "va", "name": "VELAME ABERTO", "start": "target", "distance_m": va_m, "azimuth": va_az, "style": "velame"},
-            {"id": "ql", "name": "QUEDA LIVRE", "start": "va", "distance_m": ql_m, "azimuth": ql_az, "style": "queda"},
+        azimuth_ps_1 = normalize_azimuth(va_az + 270)  # HALO!N27
+        azimuth_ps_2 = normalize_azimuth(va_az + 90)   # HALO!N25
+        return common + [
             {"id": "safety", "name": "Margem de segurança", "start": "ql", "distance_m": safety_m, "azimuth": opposite_va, "style": "margem"},
-            {"id": "half_1", "name": "DISPERSÃO/2 1", "start": "safety", "distance_m": dispersion_m / 2, "azimuth": azimuth_1, "style": "dispersao"},
-            {"id": "drag_1", "name": "Arrasto PS BC 1", "start": "half_1", "distance_m": drag_m, "azimuth": azimuth_1, "style": "arrasto"},
-            {"id": "half_2", "name": "DISPERSÃO/2 2", "start": "safety", "distance_m": dispersion_m / 2, "azimuth": azimuth_2, "style": "dispersao"},
-            {"id": "drag_2", "name": "Arrasto PS BC 2", "start": "half_2", "distance_m": drag_m, "azimuth": azimuth_2, "style": "arrasto"},
+            {"id": "half_1", "name": "DISPERSÃO/2 1", "start": "safety", "distance_m": dispersion_m / 2, "azimuth": azimuth_ps_1, "style": "dispersao"},
+            {"id": "drag_1", "name": "Arrasto PS BC 1", "start": "half_1", "distance_m": drag_m, "azimuth": azimuth_ps_1, "style": "arrasto"},
+            {"id": "half_2", "name": "DISPERSÃO/2 2", "start": "safety", "distance_m": dispersion_m / 2, "azimuth": azimuth_ps_2, "style": "dispersao"},
+            {"id": "drag_2", "name": "Arrasto PS BC 2", "start": "half_2", "distance_m": drag_m, "azimuth": azimuth_ps_2, "style": "arrasto"},
         ]
     raise ValueError("Tipo de lancamento desconhecido")
 
