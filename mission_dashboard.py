@@ -35,7 +35,7 @@ def _status_card(label, complete, detail):
 def render_mission_header(symbol_path: Path):
     logo_column, title_column = st.columns([0.65, 5], vertical_alignment="center")
     with logo_column:
-        st.image(str(symbol_path), width=72)
+        st.image(str(symbol_path), width=92)
     with title_column:
         st.markdown(
             '<p class="slop-brand-eyebrow">PLANEJAMENTO OPERACIONAL · SALTO LIVRE</p>'
@@ -122,12 +122,3 @@ def render_mission_dashboard(assets_dir: Path):
 
     if not windgram_ready:
         st.info("Processe o Windgram para começar. As demais áreas continuam acessíveis pela navegação acima.")
-
-    with st.expander("Referências visuais"):
-        freefall_column, canopy_column = st.columns(2)
-        with freefall_column:
-            st.image(str(assets_dir / "queda_livre.jpg"), width="stretch")
-            st.caption("Queda livre com equipamento de oxigênio")
-        with canopy_column:
-            st.image(str(assets_dir / "velame.jpg"), width="stretch")
-            st.caption("Velame aberto")
