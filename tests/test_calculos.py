@@ -127,7 +127,7 @@ def test_spreadsheet_direction_formulas_and_dispersion_values():
 
     assert va_wind["arithmetic_direction"] == 307
     assert ql_wind["arithmetic_direction"] == 289
-    assert mean_wind([350, 10], [10, 10])["arithmetic_direction"] == 180
+    assert mean_wind([350, 10], [10, 10])["arithmetic_direction"] == 360
     assert launch_entry_headings(307, DECLINATION) == {
         "Nariz": [330],
         "Cauda": [150],

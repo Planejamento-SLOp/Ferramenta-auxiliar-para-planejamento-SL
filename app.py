@@ -33,7 +33,20 @@ try:
 except Exception:
     GEOMAG_OK = False
 
+from camadas import (
+    CANOPY, COMMAND, FREE_FALL, NOAA_ALTITUDE_BY_MB, delimit_layers,
+)
+from camadas_ui import (
+    current_classification,
+    legs_frame,
+    phase_layers,
+    render_classification,
+    render_layer_trace,
+    reset_classification,
+    study_profile,
+)
 from planning_ui import render_daa, render_dkva, render_teams
+from ventos import FORECAST_ERROR, phase_legs, quadrant_mean, vector_sum
 from calc_dkva import one_minute_out
 from access_control import is_bind_address_allowed, is_loopback_address
 from mission_webhook import post_mission_event
@@ -134,31 +147,8 @@ def registrar_log_missao(acao):
 # TABELA NOAA READY — PRESSÃO / ALTITUDE
 # =====================================================
 
-PRESSAO_ALTITUDE_NOAA = {
-    20: 76500,
-    50: 63300,
-    100: 51800,
-    150: 44300,
-    200: 38600,
-    250: 34000,
-    300: 30000,
-    350: 26600,
-    400: 23500,
-    450: 20800,
-    500: 18200,
-    550: 15900,
-    600: 13800,
-    650: 11700,
-    700: 9800,
-    750: 8000,
-    800: 6500,
-    850: 4800,
-    900: 3250,
-    925: 2500,
-    950: 1750,
-    975: 1000,
-    1000: 0,
-}
+# Altitudes dos niveis conforme a Planilha PS ATLZ e o Curso de Salto Livre.
+PRESSAO_ALTITUDE_NOAA = NOAA_ALTITUDE_BY_MB
 
 # =====================================================
 # ESTADO INICIAL
@@ -438,63 +428,6 @@ def calcular_coordenada_destino(lat, lon, distancia_km, azimute_graus):
                              math.cos(distancia_km / R) - math.sin(lat1) * math.sin(lat2))
     
     return math.degrees(lat2), math.degrees(lon2)
-def diferenca_angular(a, b):
-    """
-    Diferença angular mínima entre dois azimutes.
-    Ex.: 350 e 10 = 20 graus.
-    """
-    return abs((a - b + 180) % 360 - 180)
-
-
-def detectar_dog_leg(df_windgram, limite_graus=90):
-    """
-    Procura uma quebra >= limite_graus dentro das camadas de Velame aberto.
-    Retorna os dois blocos (superior e inferior) se encontrar.
-    """
-    if df_windgram is None or df_windgram.empty:
-        return None
-
-    base = df_windgram[df_windgram["Fase"] == "Velame aberto"].copy()
-
-    if len(base) < 2:
-        return None
-
-    # Ordem do salto: de cima para baixo
-    base = base.sort_values("Altitude NOAA ft", ascending=False).reset_index(drop=True)
-
-    for i in range(len(base) - 1):
-        dir_atual = float(base.loc[i, "Direção °"])
-        dir_prox = float(base.loc[i + 1, "Direção °"])
-
-        diff = diferenca_angular(dir_atual, dir_prox)
-
-        if diff >= limite_graus:
-            bloco_superior = base.iloc[:i + 1].copy()
-            bloco_inferior = base.iloc[i + 1:].copy()
-
-            dir_superior = media_circular(
-                bloco_superior["Direção °"].astype(float).tolist()
-            )
-            dir_inferior = media_circular(
-                bloco_inferior["Direção °"].astype(float).tolist()
-            )
-
-            return {
-                "houve_dog_leg": True,
-                "indice_quebra": i,
-                "diferenca_graus": diff,
-                "qtd_total": len(base),
-                "qtd_superior": len(bloco_superior),
-                "qtd_inferior": len(bloco_inferior),
-                "dir_superior": dir_superior,
-                "dir_inferior": dir_inferior,
-                "bloco_superior": bloco_superior,
-                "bloco_inferior": bloco_inferior,
-            }
-
-    return None
-
-
 def resolver_geometria_dog_leg(
     lat_alvo,
     lon_alvo,
@@ -874,35 +807,13 @@ def montar_dataframe_windgram(
 ):
     linhas = []
 
-    topo_velame_ft_msl = altitude_alvo_ft + max(altura_comandamento_ft - perda_comandamento_ft, 0)
-    topo_comandamento_ft_msl = altitude_alvo_ft + altura_comandamento_ft
-
-    if altura_saida_ft is not None and altura_saida_ft > altura_comandamento_ft:
-        topo_saida_ft_msl = altitude_alvo_ft + altura_saida_ft
-    else:
-        topo_saida_ft_msl = topo_comandamento_ft_msl
-
-    # ==========================================================
-    # LÓGICA DE PAPIRO: METADE DO INTERVALO (VENTO DE SOLO)
-    # ==========================================================
-    limite_vento_solo_bruto = altitude_alvo_ft + 750
-    altitudes_noaa = sorted([r["altitude_ft_msl"] for r in registros])
-    limite_vento_solo_eficaz = limite_vento_solo_bruto
-    
-    for i in range(len(altitudes_noaa) - 1):
-        l_inf = altitudes_noaa[i]
-        l_sup = altitudes_noaa[i+1]
-        
-        # Verifica em qual intervalo o ZL + 750 caiu
-        if l_inf <= limite_vento_solo_bruto <= l_sup:
-            meio_do_intervalo = (l_inf + l_sup) / 2.0
-            if limite_vento_solo_bruto > meio_do_intervalo:
-                # Passou da metade: desconsidera a de baixo (Vento de solo vai até l_inf)
-                limite_vento_solo_eficaz = l_inf
-            else:
-                # Não passou da metade: mantém a de baixo no Velame (Vento de solo corta antes)
-                limite_vento_solo_eficaz = l_inf - 1
-            break
+    # Delimitacao pelo criterio da metade da camada (ver camadas.py)
+    limites = delimit_layers(
+        altitude_alvo_ft,
+        altura_comandamento_ft,
+        altura_saida_ft,
+        perda_comandamento_ft,
+    )
 
     for r in registros:
         if coluna not in r["valores"]:
@@ -913,19 +824,7 @@ def montar_dataframe_windgram(
 
         altura_sobre_alvo = alt - altitude_alvo_ft
 
-        # Classificação das fases com a nova regra
-        if alt < altitude_alvo_ft:
-            fase = "Abaixo do alvo"
-        elif alt <= limite_vento_solo_eficaz:
-            fase = "Vento de solo (desprezado)"
-        elif limite_vento_solo_eficaz < alt <= topo_velame_ft_msl:
-            fase = "Velame aberto"
-        elif topo_velame_ft_msl < alt <= topo_comandamento_ft_msl:
-            fase = "Comandamento"
-        elif topo_comandamento_ft_msl < alt <= topo_saida_ft_msl:
-            fase = "Queda livre"
-        else:
-            fase = "Acima da saída"
+        fase = limites.phase_of(alt)
 
         linhas.append({
             "Altitude NOAA ft": alt,
@@ -944,11 +843,12 @@ def montar_dataframe_windgram(
     return df
 
 
-def resumo_por_fase(df, fase):
+def resumo_por_fase(df, fase, excluidas=()):
     if df.empty:
         return None
 
-    base = df[df["Fase"] == fase].copy()
+    # Camadas com erro de previsao saem das medias e da contagem
+    base = df[(df["Fase"] == fase) & (~df["Pressão mb"].isin(excluidas))].copy()
 
     if base.empty:
         return None
@@ -956,7 +856,7 @@ def resumo_por_fase(df, fase):
     direcoes = base["Direção °"].astype(float).tolist()
     velocidades = base["Velocidade kt"].astype(float).tolist()
 
-    direcao_aritmetica = sum(direcoes) / len(direcoes)
+    direcao_aritmetica = quadrant_mean(direcoes).exact
     direcao_circular = media_circular(direcoes)
     direcao_ponderada = media_circular_ponderada(direcoes, velocidades)
 
@@ -980,11 +880,11 @@ def resumo_por_fase(df, fase):
     }
 
 
-def calcular_media_camadas_mais_baixas(df, qtd_camadas):
+def calcular_media_camadas_mais_baixas(df, qtd_camadas, excluidas=()):
     if df.empty:
         return None, pd.DataFrame()
 
-    base = df[df["Fase"] == "Velame aberto"].copy()
+    base = df[(df["Fase"] == "Velame aberto") & (~df["Pressão mb"].isin(excluidas))].copy()
 
     if base.empty:
         return None, pd.DataFrame()
@@ -1004,7 +904,7 @@ def calcular_media_camadas_mais_baixas(df, qtd_camadas):
     direcoes = selecionadas["Direção °"].astype(float).tolist()
     velocidades = selecionadas["Velocidade kt"].astype(float).tolist()
 
-    direcao_aritmetica = sum(direcoes) / len(direcoes)
+    direcao_aritmetica = quadrant_mean(direcoes).exact
     direcao_circular = media_circular(direcoes)
     direcao_ponderada = media_circular_ponderada(direcoes, velocidades)
 
@@ -1202,6 +1102,9 @@ def set_cell_text(cell, text, bold=False, size=12):
     run.font.size = Pt(size)
     cell.vertical_alignment = WD_CELL_VERTICAL_ALIGNMENT.CENTER
 
+ALTERNATIVA_LANCAMENTO = "Luz Verde sobre o PS"
+
+
 def gerar_folder_piloto_docx(dados):
     doc = Document()
 
@@ -1232,9 +1135,9 @@ def gerar_folder_piloto_docx(dados):
     linhas = [
         (f"ZL / Local: {dados.get('localidade', '-')}\nCoord: {dados['coord_zl']}", f"Altitude da ZL: {dados['altitude_zl_ft']}"),
         (f"Eixo de lançamento: {dados['eixo_lancamento']}", f"Altitude Adrm: {dados['altitude_aerodromo_ft']}"),
-        (f"Eixo de navegação do saltador: {dados['eixo_navegacao']}", f"Altitude PS: {dados['altitude_ps_ft']} / DAA: {dados['daa_qfe']}"),
-        (f"Alt comandamento: {dados['altura_comandamento_ft']}", f"Ajuste de altímetro: {dados['ajuste_altimetro']}"),
-        (f"Velocidade da Anv: {dados['velocidade_anv']}", "Pqdt embarcados:")
+        (f"Eixo de navegação do saltador: {dados['eixo_navegacao']}", f"Altura de lançamento: {dados['altura_lancamento_ft']}"),
+        (f"Base mínima das nuvens: {dados['base_nuvens_ft']}", f"Alternativa de lançamento: {ALTERNATIVA_LANCAMENTO}"),
+        ("Pqdt embarcados:", "")
     ]
 
     for i, linha in enumerate(linhas):
@@ -1305,6 +1208,52 @@ def criar_mapa_base(location, zoom=13):
     ).add_to(mapa)
 
     return mapa
+
+# =====================================================
+# CAMADAS E CLASSIFICAÇÃO (DOG LEG / ERRO DE PREVISÃO)
+# =====================================================
+
+def limites_do_planejamento():
+    parametros = st.session_state.get("limites_camadas")
+    return None if parametros is None else delimit_layers(*parametros)
+
+
+def camadas_com_erro_de_previsao():
+    limites = limites_do_planejamento()
+    if limites is None or "df_windgram" not in st.session_state:
+        return []
+    perfil = study_profile(st.session_state.df_windgram, limites)
+    classes = current_classification(perfil).classes
+    return [mb for mb, tipo in classes.items() if tipo == FORECAST_ERROR]
+
+
+def atualizar_resumos_de_vento():
+    """Recalcula as medias quando o MSL muda a classificacao de uma camada."""
+    if limites_do_planejamento() is None or "df_windgram" not in st.session_state:
+        return
+    excluidas = camadas_com_erro_de_previsao()
+    df = st.session_state.df_windgram
+    resumo_velame = resumo_por_fase(df, CANOPY, excluidas)
+    st.session_state.resumo_velame = resumo_velame
+    st.session_state.resumo_queda = resumo_por_fase(df, FREE_FALL, excluidas)
+    if resumo_velame:
+        st.session_state.vento_medio_velame = resumo_velame["vento_medio"]
+        st.session_state.direcao_vento_verdadeira_kmz = float(resumo_velame["direcao_ponderada"])
+        st.session_state.direcao_media_velame = float(resumo_velame["direcao_media_circular"])
+
+
+def trechos_da_fase(fase, base_ft, topo_ft):
+    """Trechos (Dog Leg) de uma fase do planejamento, com a classificacao atual."""
+    limites = limites_do_planejamento()
+    df = st.session_state.df_windgram
+    camadas = df.loc[df["Fase"] == fase, "Pressão mb"].tolist()
+    if limites is None or not camadas:
+        return []
+    classes = current_classification(study_profile(df, limites)).classes
+    return phase_legs(phase_layers(df, camadas), base_ft, topo_ft, classes)
+
+
+atualizar_resumos_de_vento()
 
 # =====================================================
 # INTERFACE E TÍTULO
@@ -1611,6 +1560,14 @@ elif aba_ativa == "Planejamento / Windgram":
                     resumo_queda = resumo_por_fase(df, "Queda livre")
 
                     st.session_state.df_windgram = df
+                    reset_classification()
+                    st.session_state.pop("haho_dog_leg", None)
+                    st.session_state.limites_camadas = (
+                        altitude_alvo_ft,
+                        altura_comandamento_ft,
+                        altura_saida_ft,
+                        perda_comandamento_ft,
+                    )
                     st.session_state.resumo_velame = resumo_velame
                     st.session_state.resumo_queda = resumo_queda
                     st.session_state.declinacao_usada = declinacao
@@ -1643,6 +1600,31 @@ elif aba_ativa == "Planejamento / Windgram":
                 resumo_velame = st.session_state.resumo_velame
                 resumo_queda = st.session_state.resumo_queda
                 declinacao = st.session_state.declinacao_usada
+
+                limites = limites_do_planejamento()
+                if limites is not None:
+                    render_layer_trace(limites, df)
+                    render_classification(study_profile(df, limites), "plan")
+                    area_ft = limites.area_ft
+                    tabelas = []
+                    try:
+                        for fase, base_ft, topo_ft in (
+                            (CANOPY, area_ft, limites.canopy.y_ft),
+                            (FREE_FALL, limites.command.y_ft, limites.launch.y_ft),
+                        ):
+                            trechos = trechos_da_fase(fase, base_ft, topo_ft)
+                            if trechos:
+                                tabelas.append(legs_frame(fase, trechos))
+                                if len(trechos) > 1:
+                                    st.warning(
+                                        f"Dog Leg em {fase}: use as médias por trecho abaixo. "
+                                        "As médias gerais misturam os trechos."
+                                    )
+                    except ValueError as exc:
+                        st.error(str(exc))
+                    if tabelas:
+                        st.markdown("#### Médias por trecho")
+                        st.dataframe(pd.concat(tabelas), hide_index=True, use_container_width=True)
 
                 if resumo_velame:
                     vento = resumo_velame["vento_medio"]
@@ -1813,12 +1795,59 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
 
     st.divider()
 
+    trechos_haho = []
+    limites = limites_do_planejamento()
+    if limites is not None and "df_windgram" in st.session_state:
+        try:
+            trechos_haho = trechos_da_fase(CANOPY, limites.area_ft, limites.area_ft + A_kft * 1000)
+        except ValueError as exc:
+            st.error(str(exc))
+    fs_trechos = []
+    if len(trechos_haho) > 1:
+        st.warning(
+            "Dog Leg no velame aberto: D é calculado por trecho e somado vetorialmente. "
+            "O vento médio e o FS únicos acima não são usados."
+        )
+        st.dataframe(legs_frame(CANOPY, trechos_haho), hide_index=True, use_container_width=True)
+        colunas_fs = st.columns(len(trechos_haho))
+        for indice, coluna_fs in enumerate(colunas_fs):
+            if indice == len(trechos_haho) - 1:
+                padrao = 1.0
+            elif indice == 0:
+                padrao = max(float(FS_kft) - 1.0, 0.0)
+            else:
+                padrao = 0.0
+            fs_trechos.append(coluna_fs.number_input(
+                f"FS do trecho {indice + 1} (kft)",
+                min_value=0.0,
+                value=padrao,
+                step=0.5,
+                key=f"haho_fs_trecho_{indice}",
+                help="Manual do MSL, exemplo 02: 1 kft no trecho de cima (abertura) e o restante no de baixo.",
+            ))
+
     if st.button("Calcular D", type="primary"):
         try:
-            if FS_kft < 2.0:
+            fs_total = sum(fs_trechos) if fs_trechos else FS_kft
+            if fs_total < 2.0:
                 st.error("FS abaixo de 2 kft. Ajuste o fator de segurança antes de calcular.")
             else:
-                D = calcular_d(A_kft, FS_kft, CteHz, V, K)
+                if fs_trechos:
+                    deslocamentos = [
+                        (calcular_d(trecho.a_kft, fs, CteHz, trecho.speed_kt, K), trecho.direction)
+                        for trecho, fs in zip(trechos_haho, fs_trechos)
+                    ]
+                    D, azimute_resultante = vector_sum(deslocamentos)
+                    st.session_state.haho_dog_leg = {
+                        "azimute": azimute_resultante,
+                        "trechos": deslocamentos,
+                    }
+                    for indice, (distancia, azimute) in enumerate(deslocamentos):
+                        st.write(f"Trecho {indice + 1}: **{distancia:.3f} NM** a **{azimute:03.0f}°**")
+                    st.write(f"Resultante: **{D:.3f} NM** a **{azimute_resultante:03.0f}°** (verdadeiro)")
+                else:
+                    st.session_state.pop("haho_dog_leg", None)
+                    D = calcular_d(A_kft, FS_kft, CteHz, V, K)
 
                 st.session_state.distancia_velame_aberto_nm = D
                 st.session_state.fs_velame_aberto_kft = FS_kft
@@ -1826,7 +1855,11 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
                 st.session_state.k_velame_aberto_kft_h = K
                 
                 # --- NOVO: SALVAR O PONTO D NA MEMÓRIA IMEDIATAMENTE ---
-                azimute_vento = float(st.session_state.get("direcao_vento_verdadeira_kmz", 0.0))
+                haho = st.session_state.get("haho_dog_leg")
+                azimute_vento = float(
+                    haho["azimute"] if haho
+                    else st.session_state.get("direcao_vento_verdadeira_kmz", 0.0)
+                )
                 dist_km = nm_para_km(D)
                 lat_d, lon_d = calcular_coordenada_destino(st.session_state.lat, st.session_state.lon, dist_km, azimute_vento)
                 
@@ -2331,7 +2364,8 @@ if aba_ativa == "Calculadora dos Pontos de Controle":
 
             resumo_pc, df_camadas_pc = calcular_media_camadas_mais_baixas(
                 st.session_state.df_windgram,
-                camadas_consideradas
+                camadas_consideradas,
+                camadas_com_erro_de_previsao(),
             )
 
             # Salva o cálculo na memória para não sumir ao clicar em outros botões
@@ -2514,26 +2548,33 @@ if aba_ativa == "Calculadora dos Pontos de Controle":
     )
 )
 
+            haho = st.session_state.get("haho_dog_leg")
+            if haho:
+                azimute_vento = float(haho["azimute"])
+
             # Ponto final da reta vermelha (PS)
             lat_fim, lon_fim = calcular_coordenada_destino(
                 lat_alvo, lon_alvo, dist_total_km, azimute_vento
             )
 
-            # Detecta Dog Leg
-            dog_leg = detectar_dog_leg(st.session_state.get("df_windgram"), limite_graus=90)
-
+            # Dog Leg calculado na aba da distância D (trechos de baixo para cima)
+            dog_leg = None
             dog_leg_geo = None
-            if dog_leg:
+            if haho and len(haho["trechos"]) == 2:
+                inferior, superior = haho["trechos"]
+                dog_leg = {"dir_inferior": inferior[1], "dir_superior": superior[1]}
                 dog_leg_geo = resolver_geometria_dog_leg(
                     lat_alvo=lat_alvo,
                     lon_alvo=lon_alvo,
                     dist_total_km=dist_total_km,
                     azimute_vermelho=azimute_vento,
-                    azimute_inferior=dog_leg["dir_inferior"],
-                    azimute_superior=dog_leg["dir_superior"],
-                    qtd_inferior=dog_leg["qtd_inferior"],
-                    qtd_superior=dog_leg["qtd_superior"],
+                    azimute_inferior=inferior[1],
+                    azimute_superior=superior[1],
+                    qtd_inferior=inferior[0],
+                    qtd_superior=superior[0],
                 )
+            elif haho:
+                st.info("Dog Leg com mais de 2 trechos: o KMZ mostra apenas a reta resultante.")
            # Ponto final da reta vermelha (Distância D original)
             lat_d, lon_d = calcular_coordenada_destino(lat_alvo, lon_alvo, dist_total_km, azimute_vento)
             
@@ -3303,6 +3344,7 @@ if aba_ativa == "Folder do Piloto":
         )
 
         st.markdown("### Parâmetros da Aeronave")
+        st.caption("A aeronave só é usada para calcular o 1' fora; a velocidade não vai para o Folder.")
         c_anv_f1, c_anv_f2 = st.columns(2)
         with c_anv_f1:
             aeronave_folder = st.selectbox(
@@ -3313,15 +3355,14 @@ if aba_ativa == "Folder do Piloto":
         with c_anv_f2:
             if aeronave_folder == "C-105 Amazonas / KC-390":
                 velocidade_anv = 70.0
-                st.number_input("Velocidade (m/s)", value=70.0, disabled=True, key="num_aero_f1")
             elif aeronave_folder == "C-95 Bandeirante":
                 velocidade_anv = 60.0
-                st.number_input("Velocidade (m/s)", value=60.0, disabled=True, key="num_aero_f2")
             elif aeronave_folder == "C-98 Caravan":
                 velocidade_anv = 45.0
-                st.number_input("Velocidade (m/s)", value=45.0, disabled=True, key="num_aero_f3")
             else:
-                velocidade_anv = st.number_input("Velocidade (m/s)", value=70.0, step=1.0, key="num_aero_f4")
+                velocidade_anv = st.number_input(
+                    "Velocidade para o cálculo do 1' fora (m/s)", value=70.0, step=1.0, key="num_aero_f4"
+                )
         distancia_teorica_1_fora_m = velocidade_anv * 60
 
         st.caption(
@@ -3485,40 +3526,32 @@ if aba_ativa == "Folder do Piloto":
         )
 
         altitude_zl_ft = float(st.session_state.get("altitude_ft", 0.0))
-        altura_comandamento_ft = float(st.session_state.get("altura_comandamento_ft", 0.0))
-
+        altura_lancamento_ft = st.session_state.get("altura_saida_ft")
         altitude_aerodromo_ft = st.session_state.get("altitude_aerodromo_partida_ft")
-        altitude_ps_ft = st.session_state.get("altitude_consulta_ft")
-        qfe_hpa = st.session_state.get("qfe_consulta_hpa")
-        ajuste_altimetro_ft = st.session_state.get("altimetro_aerodromo_alvo_ft")
+        base_nuvens_ft = st.number_input(
+            "Base mínima das nuvens (ft)",
+            min_value=0,
+            value=None,
+            step=100,
+            key="folder_base_nuvens",
+            placeholder="Preencher",
+        )
 
         def fmt_ft(valor):
             if valor is None:
                 return ""
             return f"{valor:,.0f} ft".replace(",", "X").replace(".", ",").replace("X", ".")
 
-        def fmt_qfe(valor):
-            if valor is None:
-                return ""
-            return f"{valor:.0f}".zfill(4)
-
         dados_folder = {
             "localidade": st.session_state.get("localidade_alvo", ""),
             "coord_zl": coord_zl,
             "eixo_lancamento": f"{eixo_lancamento:.0f}°",
             "eixo_navegacao": f"{eixo_navegacao:.0f}°",
-            "altura_comandamento_ft": fmt_ft(altura_comandamento_ft),
-            "velocidade_anv": f"{velocidade_anv:.0f} m/s",
             "distancia_1_fora": f"{distancia_teorica_1_fora_m:,.0f} m".replace(",", "."),
             "altitude_zl_ft": fmt_ft(altitude_zl_ft),
             "altitude_aerodromo_ft": fmt_ft(altitude_aerodromo_ft),
-            "altitude_ps_ft": fmt_ft(altitude_ps_ft),
-            "daa_qfe": fmt_qfe(qfe_hpa),
-            "ajuste_altimetro": (
-                f"{ajuste_altimetro_ft:+.0f}".replace(".", ",")
-                if ajuste_altimetro_ft is not None
-                else ""
-            ),
+            "altura_lancamento_ft": fmt_ft(altura_lancamento_ft),
+            "base_nuvens_ft": fmt_ft(base_nuvens_ft),
             "lat_4_fora": lat_4_fora,
             "lon_4_fora": lon_4_fora,
             "lat_1_fora": lat_1_fora,
@@ -3534,17 +3567,13 @@ if aba_ativa == "Folder do Piloto":
             st.write(f"**Coordenada ZL:** {dados_folder['coord_zl']}")
             st.write(f"**Eixo de lançamento:** {dados_folder['eixo_lancamento']}")
             st.write(f"**Eixo de navegação:** {dados_folder['eixo_navegacao']}")
-            st.write(f"**Alt comandamento:** {dados_folder['altura_comandamento_ft']}")
-            st.write(f"**Velocidade da Anv:** {dados_folder['velocidade_anv']}")
+            st.write(f"**Altura de lançamento:** {dados_folder['altura_lancamento_ft']}")
             st.write(f"**Distância teórica 1' fora:** {dados_folder['distancia_1_fora']}")
         with c2:
             st.write(f"**Altitude da ZL:** {dados_folder['altitude_zl_ft']}")
             st.write(f"**Altitude Adrm:** {dados_folder['altitude_aerodromo_ft']}")
-            st.write(
-                f"**Altitude PS / DAA:** "
-                f"{dados_folder['altitude_ps_ft']} / {dados_folder['daa_qfe']}"
-            )
-            st.write(f"**Ajuste de altímetro:** {dados_folder['ajuste_altimetro']}")
+            st.write(f"**Base mínima das nuvens:** {dados_folder['base_nuvens_ft']}")
+            st.write(f"**Alternativa de lançamento:** {ALTERNATIVA_LANCAMENTO}")
             st.write("**Pqdt embarcados:** ")
 
         gerar_acionado = st.button("📄 Gerar Folder do Piloto", type="primary")
@@ -3553,9 +3582,12 @@ if aba_ativa == "Folder do Piloto":
             registrar_log_missao("Gerou Folder do Piloto (Word)") # <--- RASTREADOR
             with st.spinner("📄 Gerando arquivo Word..."):                # Gera o arquivo em memória instantaneamente (sem satélite)
                 st.session_state.docx_pronto = gerar_folder_piloto_docx(dados_folder)
+                st.session_state.docx_dados = dict(dados_folder)
             st.success("✅ Folder gerado com sucesso!")
 
-        if "docx_pronto" in st.session_state:
+        if "docx_pronto" in st.session_state and st.session_state.get("docx_dados") != dados_folder:
+            st.info("Os dados mudaram: gere o Folder novamente para baixar o arquivo atualizado.")
+        elif "docx_pronto" in st.session_state:
             st.download_button(
                 label="⬇️ Baixar Folder do Piloto em Word",
                 data=st.session_state.docx_pronto,

@@ -1,6 +1,8 @@
 from math import ceil, floor, radians, sin, cos, atan2, degrees, isfinite, sqrt
 from geographiclib.geodesic import Geodesic
 
+from ventos import quadrant_mean
+
 
 VA_HEADWIND_FACTOR = 0.75
 FREE_FALL_K = 3.0
@@ -179,20 +181,14 @@ def circular_mean(directions):
 def mean_wind(directions, speeds):
     if len(directions) != len(speeds) or not directions:
         raise ValueError("Direcoes e intensidades devem ter o mesmo tamanho")
-    arithmetic_direction = arithmetic_mean(directions)
-    circular_direction = circular_mean(directions)
-    crosses_north = min(directions) < 20 and max(directions) > 340
-    spreadsheet_direction = (
-        arithmetic_direction - 360
-        if arithmetic_direction > 360
-        else arithmetic_direction
-    )
+    mean = quadrant_mean(directions)
     return {
         "speed_kt": sum(float(value) for value in speeds) / len(speeds),
-        "arithmetic_direction": spreadsheet_direction,
-        "raw_arithmetic_direction": arithmetic_direction,
-        "circular_direction": circular_direction,
-        "crosses_north": crosses_north,
+        "arithmetic_direction": mean.rounded,
+        "raw_arithmetic_direction": mean.raw_rounded,
+        "exact_direction": mean.exact,
+        "circular_direction": circular_mean(directions),
+        "corrected_indices": mean.corrected_indices,
     }
 
 

@@ -48,8 +48,9 @@ def test_safety_margin():
 def test_north_crossing_alert():
     result = mean_wind([350, 10], [10, 10])
     assert result["circular_direction"] == 0
-    assert result["arithmetic_direction"] == 180
-    assert result["crosses_north"] is True
+    # Manual do MSL, Tab 6-25: soma 360 no 1o quadrante antes da media
+    assert result["arithmetic_direction"] == 360
+    assert result["corrected_indices"] == [1]
 
 
 def test_destination_model():

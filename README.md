@@ -67,6 +67,24 @@ O app aceita bind não-loopback somente quando `hosting.allow_non_loopback` est�
 
 O Community Cloud processará dados enviados pelo usuário e o webhook, se habilitado, enviará ação, localidade e coordenadas do alvo e do aeródromo ao destino configurado. A organização autorizou hospedagem desses dados no cenário selecionado; confirme a política e restrinja o acesso também no serviço que recebe o webhook.
 
+## Camadas, médias, Dog Leg e equipes (2026-12-03)
+
+- `camadas.py`: níveis NOAA da planilha/curso e delimitação pelo critério da metade da camada (vento de solo = área + 750 ft).
+- `ventos.py`: média aritmética com correção de quadrantes, Dog Leg, erro de previsão e soma vetorial dos trechos.
+- `camadas_ui.py`: rastreio dos limites e confirmação da classificação pelo MSL.
+- A Divisão das Equipes trata cada passagem como um lançamento (ordem, blocos e alturas refeitos); o comandamento começa no mínimo aplicável.
+- Folder do Piloto: altura de lançamento, base mínima das nuvens e alternativa "Luz Verde sobre o PS".
+- Testes dos casos A–G: `python -m pytest -q tests/test_casos_camadas.py`.
+
+[A CONFIRMAR]
+- Critério automático de Dog Leg/erro de previsão e limite entre trechos = primeiro nível do trecho de cima (o exemplo 02 HAHO do manual divide no último nível do trecho de baixo).
+- Com Dog Leg no DKVA, mapa, KMZ, proas e arrasto usam a resultante vetorial de cada fase.
+- No planejamento com perda no comandamento, o velame aberto termina em comandamento − perda (fase Comandamento mantida).
+- FS por trecho no HAHO: padrão 1 kft no de cima e FS − 1 no de baixo (manual, exemplo 02).
+- ZL AFONSOS: a altitude não está gravada no app; a regressão foi testada de 0 a 200 ft.
+
+Divergências não alteradas: DKVA calcula o velame por (Δh/Vv)(V−W)·0,75 e o manual (p. 102) por D = 25·V·A; a aba de Pontos de Controle usa arrasto de 150 m para o C-95 e o manual cita 300 m.
+
 ## Dados externos e webhook
 
 - Conforme autorizado, o app mantém as consultas de busca de localidade (Nominatim/Open-Meteo) e altitude/pressão (Open-Meteo/Open-Elevation); os tiles Esri revelam ao provedor a área aproximada exibida no mapa.

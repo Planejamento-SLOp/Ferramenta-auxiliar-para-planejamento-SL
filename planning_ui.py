@@ -35,6 +35,14 @@ from calc_dkva import (
     vertical_speed_fps,
     vertical_speed_mps,
 )
+from camadas import CANOPY, FREE_FALL, delimit_layers
+from camadas_ui import (
+    legs_frame,
+    phase_layers,
+    render_classification,
+    render_layer_trace,
+    study_profile,
+)
 from daa import (
     altimeter_adjustment,
     cypres_adjustment,
@@ -47,13 +55,15 @@ from equipes import (
     CANOPY_SCALE,
     CATEGORY_MINIMUMS,
     WORK_SCALE,
-    assign_command_heights,
+    check_launch_order,
     minimum_command_height,
+    plan_passages,
     sort_team,
     validate_command_height_edits,
 )
 from kml_export import export_kmz, export_kmz_folders
 from mission_dashboard import render_map_legend
+from ventos import FORECAST_ERROR, phase_legs, vector_sum
 
 
 SEGMENT_COLORS = {
@@ -220,43 +230,18 @@ def _render_canopy_catalog_editor():
     return values, bool(errors)
 
 
-def _north_cutoff(altitudes_ft, target_ft):
-    raw_cutoff = target_ft + 750
-    altitudes = sorted(set(float(value) for value in altitudes_ft))
-    for lower, upper in zip(altitudes, altitudes[1:]):
-        if lower <= raw_cutoff <= upper:
-            midpoint = (lower + upper) / 2.0
-            return lower if raw_cutoff > midpoint else lower - 1
-    return raw_cutoff
-
-
 def _layer_options(wind_df, target_ft, command_ft, launch_ft):
     if wind_df is None or wind_df.empty:
         return [], [], pd.DataFrame()
     frame = wind_df.copy()
-    cutoff = _north_cutoff(frame["Altitude NOAA ft"].tolist(), target_ft)
-    command_msl = target_ft + command_ft
-    launch_msl = target_ft + launch_ft
-    frame["Camada DKVA"] = "Fora da camada"
-    frame.loc[
-        (frame["Altitude NOAA ft"] > cutoff)
-        & (frame["Altitude NOAA ft"] <= command_msl),
-        "Camada DKVA",
-    ] = "Velame"
-    frame.loc[
-        (frame["Altitude NOAA ft"] > command_msl)
-        & (frame["Altitude NOAA ft"] <= launch_msl),
-        "Camada DKVA",
-    ] = "Queda livre"
-    va = (
-        frame.loc[frame["Camada DKVA"] == "Velame", "Pressão mb"]
-        .astype(int)
-        .tolist()
+    limits = delimit_layers(target_ft, command_ft, launch_ft)
+    phases = frame["Altitude NOAA ft"].map(lambda value: limits.phase_of(float(value)))
+    frame["Camada DKVA"] = phases.map({CANOPY: "Velame", FREE_FALL: "Queda livre"}).fillna(
+        "Fora da camada"
     )
-    ql = (
-        frame.loc[frame["Camada DKVA"] == "Queda livre", "Pressão mb"]
-        .astype(int)
-        .tolist()
+    va, ql = (
+        frame.loc[frame["Camada DKVA"] == name, "Pressão mb"].astype(int).tolist()
+        for name in ("Velame", "Queda livre")
     )
     return va, ql, frame
 
@@ -270,6 +255,17 @@ def _wind_summary(frame, selected_mb):
         selected["Velocidade kt"].astype(float).tolist(),
     )
     return result, selected
+
+
+def _combine_legs(legs, distance_of):
+    """Soma vetorial dos deslocamentos dos trechos (Manual do MSL, Dog Leg)."""
+    distances = [distance_of(leg) for leg in legs]
+    if len(legs) == 1:
+        return distances[0], float(legs[0].direction), distances
+    total, azimuth = vector_sum(
+        [(distance, leg.direction) for distance, leg in zip(distances, legs)]
+    )
+    return total, float(int(azimuth + 0.5) % 360), distances
 
 
 def _segment_defaults(launch_type, va_m, ql_m, va_dir, ql_dir, dispersion, drag, margin):
@@ -728,10 +724,12 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
     va_layers, ql_layers, classified = _layer_options(
         wind_df, target_ft, command_ft, launch_ft
     )
-    st.caption(
-        "Camadas DKVA: sem perda no comandamento; o corte do vento de solo usa "
-        "a regra da metade do intervalo já aplicada pelo app."
-    )
+    limits = delimit_layers(target_ft, command_ft, launch_ft)
+    profile = []
+    if isinstance(classified, pd.DataFrame) and not classified.empty:
+        render_layer_trace(limits, classified)
+        profile = study_profile(classified, limits)
+    st.caption("Camadas DKVA: sem perda no comandamento.")
     if not va_layers:
         st.error("Não há níveis Windgram classificados na camada de velame para esses parâmetros.")
         return
@@ -740,6 +738,11 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
         return
 
     st.markdown("#### Seleção das camadas NOAA")
+    # Se a delimitacao mudar, a selecao volta a incluir todas as camadas.
+    for key, options in (("dkva_selected_va", va_layers), ("dkva_selected_ql", ql_layers)):
+        if st.session_state.get(f"{key}_opcoes") != options:
+            st.session_state[f"{key}_opcoes"] = list(options)
+            st.session_state.pop(key, None)
     l1, l2 = st.columns(2)
     with l1:
         selected_va = st.multiselect(
@@ -755,8 +758,14 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
             default=ql_layers,
             key="dkva_selected_ql",
         )
-    va_summary, va_frame = _wind_summary(classified, selected_va)
-    ql_summary, ql_frame = _wind_summary(classified, selected_ql)
+    classes = render_classification(profile, "dkva").classes if profile else {}
+    excluded = [mb for mb, kind in classes.items() if kind == FORECAST_ERROR]
+    va_summary, va_frame = _wind_summary(
+        classified, [mb for mb in selected_va if mb not in excluded]
+    )
+    ql_summary, ql_frame = _wind_summary(
+        classified, [mb for mb in selected_ql if mb not in excluded]
+    )
     if va_summary is None or ql_summary is None:
         st.error("Selecione ao menos um nível válido para velame e queda livre.")
         return
@@ -795,17 +804,34 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
                 declination,
             )
             st.write(
-                f"Vento médio: **{summary['speed_kt']:.2f} kt** · "
+                f"Vento médio: **{summary['speed_kt']:.3f} kt** · "
                 f"Média aritmética: **{summary['raw_arithmetic_direction']}°** · "
                 f"Direção usada verdadeira/magnética: "
                 f"**{summary['arithmetic_direction']:.0f}° / {magnetic_direction:03.0f}°**"
             )
-            if summary["crosses_north"]:
-                st.warning(
-                    "A planilha usa média aritmética; ventos próximos de 360°/0° "
-                    "podem produzir uma direção média divergente."
+            if summary["corrected_indices"]:
+                corrected = frame.iloc[summary["corrected_indices"]]["Pressão mb"]
+                st.info(
+                    "Ventos incompatíveis (1º e 4º quadrantes): somados 360° às camadas "
+                    + ", ".join(f"{int(mb)} mb" for mb in corrected)
+                    + " antes da média."
                 )
 
+    def va_leg_distance(leg):
+        return va_distance(
+            leg.top_ft - target_ft,
+            leg.bottom_ft - target_ft,
+            leg.speed_kt,
+            va_speed,
+            glide,
+            VA_HEADWIND_FACTOR,
+        )
+
+    def ql_leg_distance(leg):
+        return free_fall_distance(leg.speed_kt, leg.top_ft - target_ft, leg.bottom_ft - target_ft)
+
+    trace = []
+    resultants = {}
     try:
         va_headwind_m = va_distance(
             command_ft,
@@ -820,9 +846,43 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
             launch_ft,
             command_ft,
         )
+        if profile:
+            for name, layers, selected, bottom, top, distance_of in (
+                ("Velame aberto", va_layers, selected_va,
+                 target_ft + minimum_over_target, target_ft + command_ft, va_leg_distance),
+                ("Queda livre", ql_layers, selected_ql,
+                 target_ft + command_ft, target_ft + launch_ft, ql_leg_distance),
+            ):
+                legs = phase_legs(
+                    phase_layers(classified, layers), bottom, top, classes, selected
+                )
+                total, azimuth, distances = _combine_legs(legs, distance_of)
+                trace.append(legs_frame(name, legs, distances))
+                if len(legs) > 1:
+                    speed = sum(leg.speed_kt * leg.a_kft for leg in legs) / sum(
+                        leg.a_kft for leg in legs
+                    )
+                    resultants[name] = (total, azimuth, speed, len(legs))
     except ValueError as exc:
         st.error(str(exc))
         return
+    if "Velame aberto" in resultants:
+        va_headwind_m, azimuth, speed, _ = resultants["Velame aberto"]
+        va_headwind_m = round(va_headwind_m, 1)
+        va_summary = {**va_summary, "arithmetic_direction": azimuth, "speed_kt": speed}
+    if "Queda livre" in resultants:
+        ql_m, azimuth, speed, _ = resultants["Queda livre"]
+        ql_m = round(ql_m, 2)
+        ql_summary = {**ql_summary, "arithmetic_direction": azimuth, "speed_kt": speed}
+    if trace:
+        st.markdown("#### Memória de cálculo por trecho")
+        st.dataframe(pd.concat(trace), hide_index=True, use_container_width=True)
+    for name, (total, azimuth, speed, count) in resultants.items():
+        st.warning(
+            f"Dog Leg em {name}: {count} trechos. Resultante vetorial {total:.1f} m / "
+            f"{azimuth:03.0f}° V. O mapa, o KMZ, as proas e o arrasto usam a resultante "
+            f"(velocidade exibida: média ponderada pela espessura, {speed:.1f} kt) [A CONFIRMAR]."
+        )
 
     st.markdown("#### Aeronave e processo")
     p1, p2, p3, p4 = st.columns(4)
@@ -1408,10 +1468,13 @@ def render_teams():
         )
 
     st.markdown("#### Saltadores (adicione linhas na tabela)")
-    st.caption("O identificador do bloco é usado para não agrupar no mesmo nível mais de uma saída do mesmo bloco.")
+    st.caption(
+        "Bloco: repita o mesmo identificador para quem sai junto (a numeração reinicia em cada passagem). "
+        "Passagem (manual): deixe em branco para a divisão automática."
+    )
     categories = ["AI", "A", "B", "C", "D", "Estagiário ESL/EMSL/Readaptação", "Equipe SL da Bda Inf Pqdt / instrução CSL"]
     initial = pd.DataFrame(columns=[
-        "identificacao", "categoria", "trabalho_ql", "velame", "peso_kg", "tandem", "bloco",
+        "identificacao", "categoria", "trabalho_ql", "velame", "peso_kg", "tandem", "bloco", "passagem",
     ])
     members_df = st.data_editor(
         initial,
@@ -1427,6 +1490,7 @@ def render_teams():
             "peso_kg": st.column_config.NumberColumn("Peso (kg)", min_value=1.0, step=1.0, required=True),
             "tandem": st.column_config.CheckboxColumn("Tandem", default=False),
             "bloco": st.column_config.TextColumn("Bloco"),
+            "passagem": st.column_config.NumberColumn("Passagem (manual)", min_value=1, step=1),
         },
     )
     input_members = members_df.astype(object).where(pd.notna(members_df), None).to_dict("records")
@@ -1440,10 +1504,27 @@ def render_teams():
         occurrence = identity_counts.get(identity, 0)
         identity_counts[identity] = occurrence + 1
         member["_member_key"] = (identity, occurrence)
-    max_passage_text = st.text_input(
+    d1, d2 = st.columns(2)
+    max_passage_text = d1.text_input(
         "Máximo de saltadores por passagem (informado pelo MSL)",
         key="equipes_max_passagem_text",
         placeholder="Obrigatório para atribuir passagens e alturas",
+    )
+    passage_count = d2.number_input(
+        "Número de passagens (0 = dividir pela capacidade)",
+        min_value=0,
+        value=0,
+        step=1,
+        key="equipes_numero_passagens",
+    )
+    d3, d4 = st.columns(2)
+    interval = d3.number_input(
+        "Intervalo entre blocos (s)", min_value=0.0, value=3.0, step=0.5, key="equipes_intervalo"
+    )
+    aircraft_names = list(AIRCRAFT)
+    aircraft = d4.selectbox(
+        "Aeronave da passagem", aircraft_names,
+        index=aircraft_names.index("C-105"), key="equipes_aeronave",
     )
     base_command = st.number_input(
         "Altura-base de comandamento (ft AGL) [A CONFIRMAR]",
@@ -1480,8 +1561,7 @@ def render_teams():
         return
 
     ordered = sort_team(input_members, launch_type)
-    for index, member in enumerate(ordered):
-        member["ordem"] = index + 1
+    for member in ordered:
         member["_minimum"] = max(
             CATEGORY_MINIMUMS.get(member["categoria"], 0),
             _member_minimum(member, jump_situation),
@@ -1493,143 +1573,11 @@ def render_teams():
             raise ValueError
     except ValueError:
         max_per_passage = None
-        st.error("Informe um máximo por passagem válido para atribuir alturas e passagens.")
+        if max_passage_text.strip() or not passage_count:
+            st.error("Informe um máximo por passagem válido (ou o número de passagens).")
 
-    if max_per_passage is not None:
-        highest_minimum = max(member["_minimum"] for member in ordered)
-        if int(base_command) < highest_minimum:
-            st.warning(
-                f"A altura-base informada ({int(base_command)} ft) está abaixo do maior "
-                f"mínimo aplicável ({highest_minimum} ft); as sugestões partem desse mínimo."
-            )
-        effective_base = max(int(base_command), highest_minimum)
-        placed = assign_command_heights(
-            ordered,
-            effective_base,
-            max_per_passage,
-            launch_type,
-        )
-        for member in placed:
-            if member["altura_comandamento_atribuida_ft"] < member["_minimum"]:
-                member["altura_comandamento_atribuida_ft"] = member["_minimum"]
-        output = []
-        keys_by_order = {}
-        minimums_by_order = {}
-        blocks_by_order = {}
-        for member in placed:
-            idx = member["ordem"] - 1
-            previous = ordered[idx - 1] if idx > 0 else None
-            keys_by_order[member["ordem"]] = member["_member_key"]
-            minimums_by_order[member["ordem"]] = member["_minimum"]
-            blocks_by_order[member["ordem"]] = member.get("bloco", "")
-            output.append({
-                "Ordem": member["ordem"],
-                "Passagem": member["passagem_atribuida"],
-                "Bloco": member.get("bloco", ""),
-                "Identificação": member["identificacao"],
-                "Categoria": member["categoria"],
-                "Trabalho QL": member["trabalho_ql"],
-                "Velame": member["velame"],
-                "Peso (kg)": member["peso_kg"],
-                "Sugerido (ft AGL)": member["altura_comandamento_atribuida_ft"],
-                "Definido pelo MSL (ft AGL)": st.session_state.get(
-                    "equipes_commandamento_edits", {}
-                ).get(
-                    member["_member_key"],
-                    member["altura_comandamento_atribuida_ft"],
-                ),
-                "Mínimo aplicável (ft)": member["_minimum"],
-                "Justificativa": _rationale(member, launch_type, previous),
-            })
-        result_df = pd.DataFrame(output).sort_values(["Passagem", "Ordem"])
-        if st.button(
-            "Voltar à sugestão automática",
-            key="equipes_reset_commandamento",
-        ):
-            st.session_state.equipes_commandamento_edits = {}
-            if "equipes_commandamento_editor" in st.session_state:
-                del st.session_state["equipes_commandamento_editor"]
-            st.rerun()
-
-        st.markdown("#### Ordem de saída e comandamento")
-        edited_df = st.data_editor(
-            result_df,
-            hide_index=True,
-            use_container_width=True,
-            key="equipes_commandamento_editor",
-            disabled=[
-                "Ordem",
-                "Passagem",
-                "Bloco",
-                "Identificação",
-                "Categoria",
-                "Trabalho QL",
-                "Velame",
-                "Peso (kg)",
-                "Sugerido (ft AGL)",
-                "Mínimo aplicável (ft)",
-                "Justificativa",
-            ],
-            column_config={
-                "Definido pelo MSL (ft AGL)": st.column_config.NumberColumn(
-                    min_value=0,
-                    step=100,
-                    required=True,
-                ),
-            },
-        )
-        command_edits = dict(st.session_state.get("equipes_commandamento_edits", {}))
-        validation_members = []
-        for row in edited_df.to_dict("records"):
-            order = int(row["Ordem"])
-            member_key = keys_by_order[order]
-            command_edits[member_key] = row["Definido pelo MSL (ft AGL)"]
-            validation_members.append({
-                "identificacao": row["Identificação"],
-                "altura_comandamento_ft": row["Definido pelo MSL (ft AGL)"],
-                "minimum_ft": minimums_by_order[order],
-                "bloco": blocks_by_order[order],
-            })
-        st.session_state.equipes_commandamento_edits = command_edits
-        validation_errors = validate_command_height_edits(
-            validation_members,
-            exit_height,
-        )
-        if validation_errors:
-            with st.expander("Alertas de validação do comandamento", expanded=True):
-                for error in validation_errors:
-                    st.warning(error)
-        else:
-            st.success(
-                "Sem alertas nas regras configuradas; confirme também a doutrina e as restrições da ZL."
-            )
-
-        export_df = edited_df.rename(columns={
-            "Definido pelo MSL (ft AGL)": "Altura comandamento (ft AGL)",
-        })
-        st.session_state.equipes_resultado = export_df.to_dict("records")
-        csv_bytes = export_df.to_csv(index=False).encode("utf-8-sig")
-        excel_buffer = BytesIO()
-        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
-            export_df.to_excel(writer, index=False, sheet_name="Divisão")
-        d1, d2 = st.columns(2)
-        d1.download_button(
-            "Exportar CSV",
-            data=csv_bytes,
-            file_name="divisao_equipes.csv",
-            mime="text/csv",
-            key="download_equipes_csv",
-        )
-        d2.download_button(
-            "Exportar XLSX",
-            data=excel_buffer.getvalue(),
-            file_name="divisao_equipes.xlsx",
-            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-            key="download_equipes_xlsx",
-        )
-        st.caption("Para impressão, use a função Imprimir do navegador após conferir a tabela.")
-    else:
-        st.markdown("#### Ordem preliminar (alturas pendentes do máximo por passagem)")
+    if max_per_passage is None and not passage_count:
+        st.markdown("#### Ordem preliminar (passagens e alturas pendentes)")
         st.dataframe(pd.DataFrame([
             {
                 "Ordem": index + 1,
@@ -1642,6 +1590,179 @@ def render_teams():
             }
             for index, member in enumerate(ordered)
         ]), hide_index=True, use_container_width=True)
+        return
+
+    placed = plan_passages(
+        input_members,
+        launch_type,
+        int(base_command),
+        max_per_passage=max_per_passage,
+        passage_count=int(passage_count) or None,
+    )
+    _render_passages(
+        placed, launch_type, exit_height, max_per_passage,
+        float(interval), float(AIRCRAFT[aircraft]["speed_ms"]),
+    )
+
+
+def _command_key(member_key):
+    return f"equipes_cmd_{member_key[0]}_{member_key[1]}"
+
+
+def _store_command(member_key):
+    edits = dict(st.session_state.get("equipes_commandamento_edits", {}))
+    edits[member_key] = st.session_state[_command_key(member_key)]
+    st.session_state.equipes_commandamento_edits = edits
+
+
+def _render_passages(placed, launch_type, exit_height, max_per_passage, interval, aircraft_speed):
+    st.markdown("#### Ordem de saída e comandamento por passagem")
+    st.caption(
+        "O campo começa no mínimo aplicável. A coluna Sugerido escalona os grupos de 500 ft "
+        "pela regra do tipo de lançamento, refeita em cada passagem."
+    )
+    b1, b2 = st.columns(2)
+    if b1.button("Aplicar sugestão automática", key="equipes_aplicar_sugestao"):
+        st.session_state.equipes_commandamento_edits = {
+            member["_member_key"]: member["sugerido_ft"] for member in placed
+        }
+        st.rerun()
+    if b2.button("Voltar ao mínimo aplicável", key="equipes_reset_commandamento"):
+        st.session_state.equipes_commandamento_edits = {}
+        st.rerun()
+
+    passages = {}
+    for member in placed:
+        passages.setdefault(member["passagem_atribuida"], []).append(member)
+    export_rows = []
+    summary = []
+    widths = [0.6, 0.6, 2, 1.5, 1.7, 1.1, 1.1, 1.6]
+    for number, group in passages.items():
+        blocks = max(member["bloco_numero"] for member in group)
+        summary.append({
+            "Passagem": number,
+            "Saltadores": len(group),
+            "Blocos (NB)": blocks,
+            "Último bloco sai em (s)": (blocks - 1) * interval,
+            "Dispersão NB·I·V (m)": round(dispersion_distance(blocks, interval, aircraft_speed)),
+        })
+        st.markdown(f"##### {number}ª passagem")
+        if max_per_passage is not None and len(group) > max_per_passage:
+            st.error(
+                f"{number}ª passagem com {len(group)} saltadores, acima do máximo de {max_per_passage}."
+            )
+        header = st.columns(widths)
+        for column, title in zip(header, [
+            "Bloco", "Saída (s)", "Identificação", "Categoria", "Trabalho / velame",
+            "Mínimo aplicável (ft)", "Sugerido (ft)", "Altura de comandamento (ft)",
+        ]):
+            column.caption(title)
+        below = []
+        values = []
+        previous = None
+        edits = st.session_state.get("equipes_commandamento_edits", {})
+        for member in group:
+            member_key = member["_member_key"]
+            widget_key = _command_key(member_key)
+            minimum = int(member["_minimum"])
+            value = int(edits.get(member_key, minimum))
+            st.session_state[widget_key] = value
+            is_below = value < minimum
+            container_key = f"cmd_{'abaixo' if is_below else 'ok'}_{number}_{member['ordem']}"
+            exit_after = (member["bloco_numero"] - 1) * interval
+            with st.container(key=container_key):
+                if is_below:
+                    below.append(f"{member['identificacao']}: {value} ft (mínimo {minimum} ft)")
+                    st.markdown(
+                        f"<style>.st-key-{container_key} input {{background:#b00020 !important;"
+                        "color:#ffffff !important;}}"
+                        f".st-key-{container_key} [data-baseweb='input'] "
+                        "{border:2px solid #ff1744 !important;}</style>",
+                        unsafe_allow_html=True,
+                    )
+                row = st.columns(widths)
+                row[0].write(f"{member['bloco_numero']}º")
+                row[1].write(f"{exit_after:g}")
+                row[2].write(member["identificacao"])
+                row[3].write(member["categoria"])
+                row[4].write(f"{member['trabalho_ql']} / {member['velame']}")
+                row[5].write(f"{minimum} ft")
+                row[6].write(f"{member['sugerido_ft']} ft")
+                row[7].number_input(
+                    f"Altura de comandamento (ft) — {member['identificacao']}",
+                    min_value=0,
+                    step=100,
+                    key=widget_key,
+                    on_change=_store_command,
+                    args=(member_key,),
+                    label_visibility="collapsed",
+                )
+            values.append({
+                "identificacao": member["identificacao"],
+                "altura_comandamento_ft": value,
+                "minimum_ft": minimum,
+                "bloco": str(member["bloco_numero"]),
+                "tandem": bool(member.get("tandem")),
+            })
+            export_rows.append({
+                "Passagem": number,
+                "Bloco": member["bloco_numero"],
+                "Ordem": member["ordem"],
+                "Saída (s)": exit_after,
+                "Identificação": member["identificacao"],
+                "Categoria": member["categoria"],
+                "Trabalho QL": member["trabalho_ql"],
+                "Velame": member["velame"],
+                "Peso (kg)": member["peso_kg"],
+                "Mínimo aplicável (ft)": minimum,
+                "Sugerido (ft AGL)": member["sugerido_ft"],
+                "Altura comandamento (ft AGL)": value,
+                "Situação": "ABAIXO DO MÍNIMO" if is_below else "OK",
+                "Justificativa": _rationale(member, launch_type, previous),
+            })
+            previous = member
+        if below:
+            st.error("Comandamento ABAIXO DO MÍNIMO — corrija: " + "; ".join(below))
+        alerts = check_launch_order(values, launch_type) + [
+            error for error in validate_command_height_edits(values, exit_height)
+            if "abaixo do mínimo" not in error
+        ]
+        for alert in alerts:
+            st.warning(f"{number}ª passagem — {alert}")
+        if not below and not alerts:
+            st.success(
+                f"{number}ª passagem sem alertas nas regras configuradas; "
+                "confirme a doutrina e as restrições da ZL."
+            )
+        with st.expander(f"Justificativas da {number}ª passagem"):
+            for row in export_rows[-len(group):]:
+                st.write(f"{row['Identificação']}: {row['Justificativa']}")
+
+    st.markdown("#### Resumo por passagem")
+    st.dataframe(pd.DataFrame(summary), hide_index=True, use_container_width=True)
+
+    export_df = pd.DataFrame(export_rows)
+    st.session_state.equipes_resultado = export_rows
+    csv_bytes = export_df.to_csv(index=False).encode("utf-8-sig")
+    excel_buffer = BytesIO()
+    with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+        export_df.to_excel(writer, index=False, sheet_name="Divisão")
+    d1, d2 = st.columns(2)
+    d1.download_button(
+        "Exportar CSV",
+        data=csv_bytes,
+        file_name="divisao_equipes.csv",
+        mime="text/csv",
+        key="download_equipes_csv",
+    )
+    d2.download_button(
+        "Exportar XLSX",
+        data=excel_buffer.getvalue(),
+        file_name="divisao_equipes.xlsx",
+        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        key="download_equipes_xlsx",
+    )
+    st.caption("Para impressão, use a função Imprimir do navegador após conferir a tabela.")
 
 
 def _set_default_state(key, value):

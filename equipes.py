@@ -133,6 +133,80 @@ def assign_command_heights(ordered, base_ft, max_per_passage, launch_type):
     return placements
 
 
+def plan_passages(members, launch_type, base_ft, max_per_passage=None, passage_count=None):
+    """Cada passagem e um novo lancamento: ordem, blocos e alturas sao refeitos nela.
+
+    Cada membro traz "_minimum"; "passagem" (opcional) fixa a passagem escolhida
+    pelo MSL e "bloco" (opcional) agrupa quem sai junto.
+    """
+    if passage_count:
+        capacity = math.ceil(len(members) / passage_count)
+    elif max_per_passage and max_per_passage >= 1:
+        capacity = max_per_passage
+    else:
+        raise ValueError("Informe o maximo de saltadores por passagem")
+
+    groups = {}
+    for member in members:
+        if member.get("passagem"):
+            groups.setdefault(int(member["passagem"]), []).append(member)
+    passage = 1
+    for member in sort_team(members, launch_type):
+        if member.get("passagem"):
+            continue
+        while len(groups.get(passage, [])) >= capacity:
+            passage += 1
+        groups.setdefault(passage, []).append(member)
+
+    placed = []
+    for passage in sorted(groups):
+        ordered = sort_team(groups[passage], launch_type)
+        numbers = {}
+        numbered = []
+        for position, member in enumerate(ordered, 1):
+            label = str(member.get("bloco") or "").strip() or f"\0{position}"
+            number = numbers.setdefault(label, len(numbers) + 1)
+            numbered.append({**member, "ordem": position, "bloco_numero": number,
+                             "bloco": str(number)})
+        base = max([int(base_ft), *(int(m.get("_minimum", 0)) for m in numbered)])
+        for member in assign_command_heights(numbered, base, len(numbered), launch_type):
+            placed.append({
+                **member,
+                "passagem_atribuida": passage,
+                "sugerido_ft": member.pop("altura_comandamento_atribuida_ft"),
+            })
+    return placed
+
+
+def check_launch_order(members, launch_type):
+    """Alertas quando a ordem de comandamento contraria a regra do tipo de lancamento.
+
+    members: uma passagem, na ordem de saida. Tandem fica fora da comparacao.
+    """
+    column = [m for m in members if not bool(m.get("tandem"))]
+    center = (len(column) - 1) / 2
+    alerts = []
+    for index, (first, second) in enumerate(zip(column, column[1:])):
+        if launch_type == "Nariz":
+            direction = 1
+        elif launch_type == "Cauda":
+            direction = -1
+        elif index + 1 <= center:
+            direction = -1
+        elif index >= center:
+            direction = 1
+        else:
+            continue
+        difference = float(second["altura_comandamento_ft"]) - float(first["altura_comandamento_ft"])
+        if difference * direction < 0:
+            lower, higher = (second, first) if difference < 0 else (first, second)
+            alerts.append(
+                f"{launch_type}: {lower['identificacao']} comanda abaixo de "
+                f"{higher['identificacao']}, contra a regra do tipo de lançamento."
+            )
+    return alerts
+
+
 def validate_command_height_edits(members, exit_height_ft):
     errors = []
     heights = {}
