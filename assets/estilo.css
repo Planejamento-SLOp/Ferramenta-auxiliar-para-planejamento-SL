@@ -691,3 +691,9 @@
     transition-duration: 0.01ms !important;
   }
 }
+
+/* Exportacao e em Excel formatado: o CSV cru da barra das tabelas (virgula e nomes
+   internos) abre tudo numa coluna so no Excel em portugues. */
+[data-testid="stElementToolbarButton"]:has(button[aria-label="Download as CSV"]) {
+    display: none !important;
+}

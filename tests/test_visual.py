@@ -44,3 +44,8 @@ def test_photos_are_still_used_and_model_c_covers_first_and_last_tab():
         assert token in CSS
     for position in (1, 3, 7, 8):
         assert f'[role="radiogroup"] > :nth-child({position}) input:checked' in CSS
+
+
+def test_botao_de_csv_cru_das_tabelas_fica_escondido():
+    # O CSV da barra das tabelas sai com virgula e nomes internos; a exportacao e em Excel.
+    assert '[data-testid="stElementToolbarButton"]:has(button[aria-label="Download as CSV"])' in CSS

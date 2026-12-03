@@ -8,6 +8,7 @@ from folium.plugins import MeasureControl
 import pandas as pd
 import requests
 import io
+from datetime import datetime
 import zipfile
 import math
 import re
@@ -33,6 +34,9 @@ try:
 except Exception:
     GEOMAG_OK = False
 
+import estado
+import relatorio
+from export_excel import MIME as MIME_XLSX, gerar_xlsx, nome_arquivo
 from camadas import (
     CANOPY, COMMAND, FREE_FALL, NOAA_ALTITUDE_BY_MB, delimit_layers,
 )
@@ -45,7 +49,9 @@ from camadas_ui import (
     reset_classification,
     study_profile,
 )
-from planning_ui import render_daa, render_dkva, render_teams
+from planning_ui import (
+    SecaoIndisponivel, calcular_dkva, calcular_equipes, render_daa, render_dkva, render_teams,
+)
 from ventos import FORECAST_ERROR, phase_legs, quadrant_mean, vector_sum
 from calc_dkva import one_minute_out
 from access_control import is_bind_address_allowed, is_loopback_address
@@ -62,6 +68,9 @@ st.set_page_config(
     page_icon="🪂",
     layout="wide"
 )
+
+# Armazenamento central do preenchimento (ver estado.py).
+estado.iniciar()
 
 APP_DIR = Path(__file__).resolve().parent
 ASSETS_DIR = APP_DIR / "assets"
@@ -196,13 +205,14 @@ if "last_lat_calc" not in st.session_state:
 
 if "last_lon_calc" not in st.session_state:
     st.session_state.last_lon_calc = None
-if "windgram_texto" not in st.session_state:
-    st.session_state.windgram_texto = ""
 if "mapa_aerodromo_rev" not in st.session_state:
     st.session_state.mapa_aerodromo_rev = 0
 
 if "ultimo_clique_aerodromo" not in st.session_state:
     st.session_state.ultimo_clique_aerodromo = None
+
+if "localidade_alvo" not in st.session_state:
+    st.session_state.localidade_alvo = ""
 
 if "lat_aerodromo_partida" not in st.session_state:
     st.session_state.lat_aerodromo_partida = st.session_state.lat
@@ -1227,6 +1237,144 @@ def camadas_com_erro_de_previsao():
     return [mb for mb, tipo in classes.items() if tipo == FORECAST_ERROR]
 
 
+def recalcular_camadas_com_parametros_atuais():
+    """Camadas são dado derivado: mudou um parâmetro depois de carregar o Windgram,
+    a mesma delimitação é refeita sobre o texto carregado."""
+    anteriores = st.session_state.get("limites_camadas")
+    texto = st.session_state.get("windgram_processado")
+    if anteriores is None or not texto:
+        return
+    area, comandamento, saida, perda = anteriores
+    atuais = (
+        float(st.session_state.altitude_ft),
+        estado.valor("missao__comandamento", comandamento),
+        estado.valor("missao__saida", saida),
+        estado.valor("perda_comandamento", perda),
+    )
+    if atuais == tuple(anteriores):
+        return
+    registros, colunas = processar_windgram(texto)
+    if not registros:
+        return
+    coluna = (colunas or list(registros[0]["valores"]))[0]
+    st.session_state.df_windgram = montar_dataframe_windgram(
+        registros=registros,
+        coluna=coluna,
+        altitude_alvo_ft=atuais[0],
+        altura_comandamento_ft=atuais[1],
+        perda_comandamento_ft=atuais[3],
+        altura_saida_ft=atuais[2],
+    )
+    st.session_state.limites_camadas = atuais
+
+
+AERONAVES_FOLDER = ["C-105 Amazonas / KC-390", "C-95 Bandeirante", "C-98 Caravan", "Outra (Manual)"]
+VELOCIDADES_FOLDER = {"C-105 Amazonas / KC-390": 70.0, "C-95 Bandeirante": 60.0, "C-98 Caravan": 45.0}
+TIPO_E_PS_DO_FOLDER = {
+    "Lançamento de Nariz": ("Nariz", "drag"),
+    "Lançamento de Cauda": ("Cauda", "drag"),
+    "Boca do Cone — PS 1": ("Boca do Cone", "drag_1"),
+    "Boca do Cone — PS 2": ("Boca do Cone", "drag_2"),
+}
+TIPOS_FOLDER = list(TIPO_E_PS_DO_FOLDER)
+FORMATOS_FOLDER = [
+    "GMD - Graus e minutos decimais",
+    "GMS - Graus, minutos e segundos",
+    "GD - Graus decimais",
+]
+
+
+def velocidade_do_folder():
+    aeronave = estado.valor("sel_aero_folder", AERONAVES_FOLDER[0])
+    if aeronave in VELOCIDADES_FOLDER:
+        return VELOCIDADES_FOLDER[aeronave]
+    return estado.valor("num_aero_f4", 70.0)
+
+
+def ponto_dkva_do_folder(tipo_lancamento):
+    tipo, ps_id = TIPO_E_PS_DO_FOLDER[tipo_lancamento]
+    pontos = st.session_state.get("dkva_latest", {}).get("points_by_type", {}).get(tipo, [])
+    return next((ponto for ponto in pontos if ponto["segment_id"] == ps_id), None)
+
+
+def fmt_ft(valor):
+    if valor is None:
+        return ""
+    return f"{valor:,.0f} ft".replace(",", "X").replace(".", ",").replace("X", ".")
+
+
+def montar_dados_folder():
+    """Dados do Folder a partir do armazenamento central; devolve (dados, PS ou None)."""
+    tipo_lancamento = estado.valor("folder_tipo_lancamento", TIPOS_FOLDER[0])
+    formato = estado.valor("formato_coord_folder", FORMATOS_FOLDER[0])
+    velocidade = velocidade_do_folder()
+    distancia_1_fora_m = velocidade * 60
+    latest_dkva = st.session_state.get("dkva_latest", {})
+    ponto = ponto_dkva_do_folder(tipo_lancamento)
+
+    # --- CÁLCULO DO 1' FORA AUTOMÁTICO ---
+    um_fora = None
+    ps = None
+    if ponto is not None:
+        ps = ponto["coordinates"]
+        um_fora = one_minute_out(
+            ps[0], ps[1], velocidade,
+            ponto["entry_heading_magnetic"], latest_dkva["declination"],
+        )["coordinate"]
+    elif not latest_dkva.get("points_by_type") and "ps_lat" in st.session_state and "ps_lon" in st.session_state:
+        ps = (float(st.session_state.ps_lat), float(st.session_state.ps_lon))
+        az_vento_verdadeiro = float(st.session_state.get("direcao_vento_verdadeira_kmz", 0.0))
+
+        # Avião voa do 1' fora para o PS. Retrocedemos do PS para achar o 1' fora.
+        if tipo_lancamento == "Lançamento de Nariz":
+            az_para_1_fora = contra_azimute(az_vento_verdadeiro)
+        else:
+            az_para_1_fora = az_vento_verdadeiro
+
+        um_fora = calcular_coordenada_destino(
+            ps[0], ps[1], distancia_1_fora_m / 1000.0, az_para_1_fora
+        )
+
+    if um_fora is not None:
+        estado.definir("folder_lat_1_fora", formatar_lat_por_formato(um_fora[0], formato))
+        estado.definir("folder_lon_1_fora", formatar_lon_por_formato(um_fora[1], formato))
+
+    declinacao_ref = float(
+        st.session_state.get("declinacao_usada", st.session_state.get("declinacao", 0.0)) or 0.0
+    )
+    direcao_base_verdadeira = float(st.session_state.get("direcao_vento_verdadeira_kmz", 0.0))
+
+    if ponto is not None:
+        eixo_lancamento = ponto["entry_heading_magnetic"]
+        eixo_navegacao = latest_dkva["navigation_magnetic"]
+    else:
+        eixo_nariz = verdadeiro_para_magnetico(direcao_base_verdadeira, declinacao_ref)
+        eixo_cauda = contra_azimute(eixo_nariz)
+        eixo_lancamento = eixo_nariz if tipo_lancamento == "Lançamento de Nariz" else eixo_cauda
+        eixo_navegacao = eixo_cauda
+
+    dados = {
+        "localidade": st.session_state.get("localidade_alvo", ""),
+        "coord_zl": formatar_coord_por_formato(
+            float(st.session_state.lat), float(st.session_state.lon), formato
+        ),
+        "eixo_lancamento": f"{eixo_lancamento:.0f}°",
+        "eixo_navegacao": f"{eixo_navegacao:.0f}°",
+        "distancia_1_fora": f"{distancia_1_fora_m:,.0f} m".replace(",", "."),
+        "altitude_zl_ft": fmt_ft(float(st.session_state.get("altitude_ft", 0.0))),
+        "altitude_aerodromo_ft": fmt_ft(st.session_state.get("altitude_aerodromo_partida_ft")),
+        "altura_lancamento_ft": fmt_ft(st.session_state.get("altura_saida_ft")),
+        "base_nuvens_ft": fmt_ft(estado.valor("folder_base_nuvens")),
+        "lat_4_fora": estado.valor("folder_lat_4_fora", "-"),
+        "lon_4_fora": estado.valor("folder_lon_4_fora", "-"),
+        "lat_1_fora": estado.valor("folder_lat_1_fora", ""),
+        "lon_1_fora": estado.valor("folder_lon_1_fora", ""),
+        "ps_lat_dm": "" if ps is None else formatar_lat_por_formato(float(ps[0]), formato),
+        "ps_lon_dm": "" if ps is None else formatar_lon_por_formato(float(ps[1]), formato),
+    }
+    return dados, ps
+
+
 def atualizar_resumos_de_vento():
     """Recalcula as medias quando o MSL muda a classificacao de uma camada."""
     if limites_do_planejamento() is None or "df_windgram" not in st.session_state:
@@ -1253,7 +1401,78 @@ def trechos_da_fase(fase, base_ft, topo_ft):
     return phase_legs(phase_layers(df, camadas), base_ft, topo_ft, classes)
 
 
+def atualizar_resultados_derivados():
+    """DKVA e Divisão alimentam outras abas: com a aba fechada, refaz o cálculo."""
+    aberta = st.session_state.get("aba_ativa_principal")
+    if "dkva_latest" in st.session_state and aberta != "Salto sobre o Alvo (DKVA)":
+        ps_do_dkva = str(st.session_state.get("ps_origem", "")).startswith("PS DKVA")
+        try:
+            latest = calcular_dkva(media_circular_ponderada)["latest"]
+        except (SecaoIndisponivel, ValueError, KeyError):
+            del st.session_state["dkva_latest"]
+            if ps_do_dkva:
+                for chave in ("ps_lat", "ps_lon", "ps_origem"):
+                    st.session_state.pop(chave, None)
+        else:
+            st.session_state.dkva_latest = latest
+            if ps_do_dkva:
+                st.session_state.ps_lat = latest["ps_lat"]
+                st.session_state.ps_lon = latest["ps_lon"]
+    if "equipes_resultado" in st.session_state and aberta != "Divisão das Equipes":
+        try:
+            st.session_state.equipes_resultado = calcular_equipes()["linhas"]
+        except (SecaoIndisponivel, ValueError, KeyError):
+            st.session_state.equipes_resultado = []
+
+
+def entrada_do_d():
+    """Valores atuais de que o D depende, para saber se o último cálculo ainda vale."""
+    perfis = carregar_perfis_velame()
+    nome = estado.saneado(
+        estado.valor("velame__perfil", perfis[0]["nome"]),
+        perfis[0]["nome"], [p["nome"] for p in perfis],
+    )
+    perfil = next(p for p in perfis if p["nome"] == nome)
+    vento = float(st.session_state.vento_medio_velame)
+    a_kft = estado.valor(
+        "velame__a", float(st.session_state.get("altura_comandamento_ft", 12000.0)) / 1000.0,
+        estado.preenchido("missao__comandamento"),
+    )
+    fs = estado.valor("velame__fs", float(perfil.get("fs_kft", 2.0)), nome)
+    ctehz = estado.valor("velame__ctehz", float(perfil.get("constante_horizontal_kt", 23.3)), nome)
+    v = estado.valor("velame__v", vento, vento)
+    k = estado.valor("velame__k", float(perfil.get("k_kft_h", 40.6)), nome)
+    trechos = []
+    limites = limites_do_planejamento()
+    if limites is not None and "df_windgram" in st.session_state:
+        try:
+            trechos = trechos_da_fase(CANOPY, limites.area_ft, limites.area_ft + a_kft * 1000)
+        except ValueError:
+            trechos = []
+    fs_trechos = []
+    if len(trechos) > 1:
+        for indice in range(len(trechos)):
+            padrao = _fs_padrao_do_trecho(indice, len(trechos), fs)
+            fs_trechos.append(
+                estado.valor(f"haho_fs_trecho_{indice}", padrao, (len(trechos), padrao))
+            )
+    return (
+        a_kft, fs, ctehz, v, k, tuple(fs_trechos),
+        tuple((t.a_kft, t.speed_kt, t.direction) for t in trechos) if fs_trechos else (),
+    )
+
+
+def _fs_padrao_do_trecho(indice, quantidade, fs_kft):
+    if indice == quantidade - 1:
+        return 1.0
+    if indice == 0:
+        return max(float(fs_kft) - 1.0, 0.0)
+    return 0.0
+
+
+recalcular_camadas_com_parametros_atuais()
 atualizar_resumos_de_vento()
+atualizar_resultados_derivados()
 
 # =====================================================
 # INTERFACE E TÍTULO
@@ -1302,11 +1521,13 @@ elif aba_ativa == "Planejamento / Windgram":
             "Base Avç SL-Resende": {"lat": -22.475264, "lon": -44.477178},
         }
         
-        zl_selecionada = st.selectbox(
-            "Zonas de Lançamento Rápidas", 
-            list(zls_cadastradas.keys()),
+        zl_selecionada = estado.campo(
+            st.selectbox,
+            "Zonas de Lançamento Rápidas",
+            "sel_zl_rapida",
+            "Personalizado / Outro",
+            opcoes=list(zls_cadastradas.keys()),
             help="Selecione uma ZL salva para preencher as coordenadas e o mapa automaticamente.",
-            key="sel_zl_rapida"
         )
         
         if zl_selecionada != "Personalizado / Outro" and st.session_state.get("ultima_zl_selecionada") != zl_selecionada:
@@ -1321,16 +1542,22 @@ elif aba_ativa == "Planejamento / Windgram":
         # ---------------------------------
 
         # Caixa para digitar o nome da ZL (agora atualizada pela seleção acima)
-        localidade_alvo = st.text_input(
-            "Localidade / Nome da ZL", 
-            value=st.session_state.get("localidade_alvo", ""),
-            placeholder="Ex: ZL Boi Preto / Anápolis-GO"
+        localidade_alvo = estado.espelho(
+            st.text_input,
+            "Localidade / Nome da ZL",
+            "dados__localidade",
+            "localidade_alvo",
+            converter=str,
+            placeholder="Ex: ZL Boi Preto / Anápolis-GO",
         )
         st.session_state.localidade_alvo = localidade_alvo
 
-        busca = st.text_input(
+        busca = estado.campo(
+            st.text_input,
             "Pesquisar coordenadas por cidade",
-            placeholder="Ex: Campo Grande, Goiânia, Anápolis, Fazenda..."
+            "dados__busca",
+            "",
+            placeholder="Ex: Campo Grande, Goiânia, Anápolis, Fazenda...",
         )
 
         if st.button("🔎 Pesquisar local"):
@@ -1368,46 +1595,52 @@ elif aba_ativa == "Planejamento / Windgram":
             # Grava na memória para não rodar em loop
             st.session_state.last_lat_calc = st.session_state.lat
             st.session_state.last_lon_calc = st.session_state.lon
+            recalcular_camadas_com_parametros_atuais()
+            atualizar_resumos_de_vento()
 
         c1, c2, c3 = st.columns(3)
 
         with c1:
-            lat = st.number_input(
+            lat = estado.espelho(
+                st.number_input,
                 "Latitude",
-                value=float(st.session_state.lat),
+                f"lat_planejamento_{st.session_state.mapa_planejamento_rev}",
+                "lat",
                 step=0.0001,
                 format="%.6f",
-                key=f"lat_planejamento_{st.session_state.mapa_planejamento_rev}",
             )
             st.session_state.lat = float(lat)
-            
+
         with c2:
-            lon = st.number_input(
+            lon = estado.espelho(
+                st.number_input,
                 "Longitude",
-                value=float(st.session_state.lon),
+                f"lon_planejamento_{st.session_state.mapa_planejamento_rev}",
+                "lon",
                 step=0.0001,
                 format="%.6f",
-                key=f"lon_planejamento_{st.session_state.mapa_planejamento_rev}",
             )
             st.session_state.lon = float(lon)
-            
+
         with c3:
-            altitude_alvo_ft = st.number_input(
+            altitude_alvo_ft = estado.espelho(
+                st.number_input,
                 "Altitude do alvo ft MSL",
-                value=float(st.session_state.altitude_ft),
+                f"altitude_planejamento_{st.session_state.mapa_planejamento_rev}",
+                "altitude_ft",
                 step=50.0,
-                key=f"altitude_planejamento_{st.session_state.mapa_planejamento_rev}",
             )
             st.session_state.altitude_ft = float(altitude_alvo_ft)
 
         st.session_state.centro_mapa = [st.session_state.lat, st.session_state.lon]
 
         if st.session_state.declinacao is None:
-            declinacao = st.number_input(
+            declinacao = estado.campo(
+                st.number_input,
                 "Declinação magnética manual",
-                value=0.0,
+                "declinacao_manual",
+                0.0,
                 step=0.1,
-                key="declinacao_manual",
             )
         else:
             declinacao = st.session_state.declinacao
@@ -1455,30 +1688,35 @@ elif aba_ativa == "Planejamento / Windgram":
     c4, c5, c6 = st.columns(3)
 
     with c4:
-            altura_comandamento_ft = st.number_input(
+            altura_comandamento_ft = estado.compartilhado(
+                st.number_input,
                 "Altura de comandamento ft",
-                value=12000.0,
+                "altura_comandamento",
+                "missao__comandamento",
+                12000.0,
                 step=500.0,
-                key="altura_comandamento",
             )
     st.session_state.altura_comandamento_ft = altura_comandamento_ft
 
     with c5:
-            perda_comandamento_ft = st.number_input(
+            perda_comandamento_ft = estado.campo(
+                st.number_input,
                 "Perda no comandamento ft",
-                value=1000.0,
+                "perda_comandamento",
+                1000.0,
                 step=100.0,
-                key="perda_comandamento",
             )
     st.session_state.perda_comandamento_ft = float(perda_comandamento_ft)
 
     with c6:
-            altura_saida_ft = st.number_input(
+            altura_saida_ft = estado.compartilhado(
+                st.number_input,
                 "Altura de saída ft",
-                value=float(st.session_state.get("altura_saida_ft", 12000.0)),
+                "altura_saida",
+                "missao__saida",
+                float(st.session_state.get("altura_saida_ft", 12000.0)),
                 step=500.0,
                 help="Opcional. Se for igual ao comandamento, praticamente não haverá faixa de queda livre colorida.",
-                key="altura_saida",
             )
     st.session_state.altura_saida_ft = float(altura_saida_ft)
 
@@ -1527,11 +1765,13 @@ elif aba_ativa == "Planejamento / Windgram":
                     """
                 )
 
-    texto_windgram = st.text_area(
+    texto_windgram = estado.campo(
+                st.text_area,
                 "Cole aqui o Windgram textual",
+                "windgram_texto",
+                "",
                 height=260,
                 placeholder="Ex:\nFHR: + 0.\n700.mb 290@030\n750.mb 289@029\n800.mb 286@026",
-                key="windgram_texto",
             )
         # Backup bruto do Windgram para o relatório/AAR
     st.session_state.windgram_texto_bruto = texto_windgram
@@ -1560,6 +1800,7 @@ elif aba_ativa == "Planejamento / Windgram":
                     resumo_queda = resumo_por_fase(df, "Queda livre")
 
                     st.session_state.df_windgram = df
+                    st.session_state.windgram_processado = texto_windgram
                     reset_classification()
                     st.session_state.pop("haho_dog_leg", None)
                     st.session_state.limites_camadas = (
@@ -1728,9 +1969,12 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
 
     nomes_perfis = [p["nome"] for p in perfis]
 
-    perfil_escolhido_nome = st.selectbox(
+    perfil_escolhido_nome = estado.campo(
+        st.selectbox,
         "Selecionar perfil salvo",
-        nomes_perfis
+        "velame__perfil",
+        nomes_perfis[0],
+        opcoes=nomes_perfis,
     )
 
     perfil_escolhido = next(
@@ -1754,18 +1998,23 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         st.session_state.get("altura_comandamento_ft", 12000.0)
     ) / 1000.0
 
-        A_kft = st.number_input(
-        "A — Altura de comandamento do paraquedas (kft)",
-        value=altura_comandamento_kft_auto,
-        step=0.1,
-        key=f"calc_d_a_auto_{int(st.session_state.get('altura_comandamento_ft', 12000.0))}",
-        help="Valor preenchido automaticamente a partir da Altura de comandamento informada na aba Planejamento."
-    )
-        FS_kft = st.number_input(
-            "FS — Fator de Segurança (kft)",
-            value=float(perfil_escolhido.get("fs_kft", 2.0)),
+        A_kft = estado.campo(
+            st.number_input,
+            "A — Altura de comandamento do paraquedas (kft)",
+            "velame__a",
+            altura_comandamento_kft_auto,
+            depende_de=estado.preenchido("missao__comandamento"),
             step=0.1,
-            help="Exemplo: 2.0 significa 2.000 ft."
+            help="Valor preenchido automaticamente a partir da Altura de comandamento informada na aba Planejamento.",
+        )
+        FS_kft = estado.campo(
+            st.number_input,
+            "FS — Fator de Segurança (kft)",
+            "velame__fs",
+            float(perfil_escolhido.get("fs_kft", 2.0)),
+            depende_de=perfil_escolhido_nome,
+            step=0.1,
+            help="Exemplo: 2.0 significa 2.000 ft.",
         )
 
         st.warning(
@@ -1774,23 +2023,32 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         )
 
     with c2:
-        CteHz = st.number_input(
+        CteHz = estado.campo(
+            st.number_input,
             "Constante Horizontal (kt)",
-            value=float(perfil_escolhido.get("constante_horizontal_kt", 23.3)),
-            step=0.1
-        )
-
-        V = st.number_input(
-            "Velocidade média dos ventos de camada (kt)",
-            value=vento_default,
+            "velame__ctehz",
+            float(perfil_escolhido.get("constante_horizontal_kt", 23.3)),
+            depende_de=perfil_escolhido_nome,
             step=0.1,
-            help="Este valor vem automaticamente da aba Planejamento / Windgram."
         )
 
-        K = st.number_input(
+        V = estado.campo(
+            st.number_input,
+            "Velocidade média dos ventos de camada (kt)",
+            "velame__v",
+            vento_default,
+            depende_de=vento_default,
+            step=0.1,
+            help="Este valor vem automaticamente da aba Planejamento / Windgram.",
+        )
+
+        K = estado.campo(
+            st.number_input,
             "K — Constante vertical (kft/h)",
-            value=float(perfil_escolhido.get("k_kft_h", 40.6)),
-            step=0.1
+            "velame__k",
+            float(perfil_escolhido.get("k_kft_h", 40.6)),
+            depende_de=perfil_escolhido_nome,
+            step=0.1,
         )
 
     st.divider()
@@ -1811,20 +2069,20 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         st.dataframe(legs_frame(CANOPY, trechos_haho), hide_index=True, use_container_width=True)
         colunas_fs = st.columns(len(trechos_haho))
         for indice, coluna_fs in enumerate(colunas_fs):
-            if indice == len(trechos_haho) - 1:
-                padrao = 1.0
-            elif indice == 0:
-                padrao = max(float(FS_kft) - 1.0, 0.0)
-            else:
-                padrao = 0.0
-            fs_trechos.append(coluna_fs.number_input(
+            padrao = _fs_padrao_do_trecho(indice, len(trechos_haho), FS_kft)
+            fs_trechos.append(estado.campo(
+                coluna_fs.number_input,
                 f"FS do trecho {indice + 1} (kft)",
+                f"haho_fs_trecho_{indice}",
+                padrao,
+                depende_de=(len(trechos_haho), padrao),
                 min_value=0.0,
-                value=padrao,
                 step=0.5,
-                key=f"haho_fs_trecho_{indice}",
                 help="Manual do MSL, exemplo 02: 1 kft no trecho de cima (abertura) e o restante no de baixo.",
             ))
+
+    entrada_d = entrada_do_d()
+    calculou_agora = False
 
     if st.button("Calcular D", type="primary"):
         try:
@@ -1832,6 +2090,7 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
             if fs_total < 2.0:
                 st.error("FS abaixo de 2 kft. Ajuste o fator de segurança antes de calcular.")
             else:
+                deslocamentos, azimute_resultante = [], None
                 if fs_trechos:
                     deslocamentos = [
                         (calcular_d(trecho.a_kft, fs, CteHz, trecho.speed_kt, K), trecho.direction)
@@ -1842,9 +2101,6 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
                         "azimute": azimute_resultante,
                         "trechos": deslocamentos,
                     }
-                    for indice, (distancia, azimute) in enumerate(deslocamentos):
-                        st.write(f"Trecho {indice + 1}: **{distancia:.3f} NM** a **{azimute:03.0f}°**")
-                    st.write(f"Resultante: **{D:.3f} NM** a **{azimute_resultante:03.0f}°** (verdadeiro)")
                 else:
                     st.session_state.pop("haho_dog_leg", None)
                     D = calcular_d(A_kft, FS_kft, CteHz, V, K)
@@ -1853,7 +2109,15 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
                 st.session_state.fs_velame_aberto_kft = FS_kft
                 st.session_state.ctehz_velame_aberto_kt = CteHz
                 st.session_state.k_velame_aberto_kft_h = K
-                
+                st.session_state.resultado_velame = {
+                    "d_nm": D,
+                    "trechos": deslocamentos,
+                    "azimute": azimute_resultante,
+                    "entrada": entrada_d,
+                    "a_kft": A_kft, "fs_kft": FS_kft, "ctehz": CteHz, "v_kt": V, "k": K,
+                    "fs_trechos": list(fs_trechos),
+                }
+
                 # --- NOVO: SALVAR O PONTO D NA MEMÓRIA IMEDIATAMENTE ---
                 haho = st.session_state.get("haho_dog_leg")
                 azimute_vento = float(
@@ -1862,27 +2126,45 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
                 )
                 dist_km = nm_para_km(D)
                 lat_d, lon_d = calcular_coordenada_destino(st.session_state.lat, st.session_state.lon, dist_km, azimute_vento)
-                
+
                 st.session_state.ps_lat = lat_d
                 st.session_state.ps_lon = lon_d
                 st.session_state.ps_origem = "Ponto Limite D (Velame Aberto)"
                 # ---------------------------------------------------------
-
-                r1, r2, r3 = st.columns(3)
-
-                with r1:
-                    st.metric("D em NM", f"{D:.3f} NM")
-
-                with r2:
-                    st.metric("D em km", f"{nm_para_km(D):.3f} km")
-
-                with r3:
-                    st.metric("D em metros", f"{D * 1852:.0f} m")
-
-                st.success("Distância para velame aberto calculada com sucesso.")
+                calculou_agora = True
 
         except Exception as e:
             st.error(str(e))
+
+    # O resultado do ultimo calculo continua na tela depois de trocar de aba.
+    resultado_d = st.session_state.get("resultado_velame")
+    if resultado_d:
+        if resultado_d["entrada"] != entrada_d:
+            st.warning(
+                "Resultado desatualizado: os dados mudaram depois do cálculo. "
+                "Clique em Calcular D novamente (o D abaixo e o PS ainda são os anteriores)."
+            )
+        for indice, (distancia, azimute) in enumerate(resultado_d["trechos"]):
+            st.write(f"Trecho {indice + 1}: **{distancia:.3f} NM** a **{azimute:03.0f}°**")
+        if resultado_d["trechos"]:
+            st.write(
+                f"Resultante: **{resultado_d['d_nm']:.3f} NM** a "
+                f"**{resultado_d['azimute']:03.0f}°** (verdadeiro)"
+            )
+        D = resultado_d["d_nm"]
+        r1, r2, r3 = st.columns(3)
+
+        with r1:
+            st.metric("D em NM", f"{D:.3f} NM")
+
+        with r2:
+            st.metric("D em km", f"{nm_para_km(D):.3f} km")
+
+        with r3:
+            st.metric("D em metros", f"{D * 1852:.0f} m")
+
+        if calculou_agora:
+            st.success("Distância para velame aberto calculada com sucesso.")
 
     st.divider()
     st.markdown("#### 📍 Consulta do PS e Aeródromo")
@@ -1907,21 +2189,25 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         c_ps_lat, c_ps_lon = st.columns(2)
 
         with c_ps_lat:
-            lat_consulta = st.number_input(
+            lat_consulta = estado.campo(
+                st.number_input,
                 "Latitude do PS",
-                value=lat_padrao_consulta,
+                "ps__lat",
+                lat_padrao_consulta,
+                depende_de=round(lat_padrao_consulta, 6),
                 step=0.0001,
                 format="%.6f",
-                key=f"lat_consulta_ps_{round(lat_padrao_consulta, 6)}"
             )
 
         with c_ps_lon:
-            lon_consulta = st.number_input(
+            lon_consulta = estado.campo(
+                st.number_input,
                 "Longitude do PS",
-                value=lon_padrao_consulta,
+                "ps__lon",
+                lon_padrao_consulta,
+                depende_de=round(lon_padrao_consulta, 6),
                 step=0.0001,
                 format="%.6f",
-                key=f"lon_consulta_ps_{round(lon_padrao_consulta, 6)}"
             )
 
         st.success("Coordenada do PS carregada automaticamente.")
@@ -1943,11 +2229,13 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         "Skydive Cerrado": {"lat": -16.362042, "lon": -48.928371}
     }
     
-    aero_selecionado_va = st.selectbox(
-        "Aeródromos Conhecidos", 
-        list(aeros_cadastrados_va.keys()),
+    aero_selecionado_va = estado.campo(
+        st.selectbox,
+        "Aeródromos Conhecidos",
+        "sel_aero_conhecido_va",
+        "Personalizado / Outro",
+        opcoes=list(aeros_cadastrados_va.keys()),
         help="Selecione um aeródromo salvo para preencher as coordenadas e o mapa automaticamente.",
-        key="sel_aero_conhecido_va"
     )
     
     if aero_selecionado_va != "Personalizado / Outro" and st.session_state.get("ultimo_aero_selecionado_va") != aero_selecionado_va:
@@ -1960,13 +2248,17 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         st.session_state.ultimo_aero_selecionado_va = "Personalizado / Outro"
     # --------------------------------------------------
 
-    with st.form("form_busca_aerodromo"):
-        busca_aerodromo = st.text_input(
+    # Sem st.form: o texto digitado precisa ficar salvo mesmo sem clicar em buscar.
+    with st.container(border=True):
+        busca_aerodromo = estado.campo(
+            st.text_input,
             "Buscar aeródromo/localidade de partida",
-            placeholder="Ex: Campo Grande MS, Anápolis, Goiânia, Base Aérea..."
+            "velame__busca_aerodromo",
+            "",
+            placeholder="Ex: Campo Grande MS, Anápolis, Goiânia, Base Aérea...",
         )
 
-        buscar_aerodromo = st.form_submit_button("🔎 Buscar local do aeródromo")
+        buscar_aerodromo = st.button("🔎 Buscar local do aeródromo", key="velame__buscar_aerodromo")
 
     if buscar_aerodromo:
         if busca_aerodromo.strip():
@@ -1991,21 +2283,23 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
     c_aero_lat, c_aero_lon = st.columns(2)
 
     with c_aero_lat:
-        lat_aerodromo = st.number_input(
+        lat_aerodromo = estado.espelho(
+            st.number_input,
             "Latitude do aeródromo de partida",
-            value=float(st.session_state.lat_aerodromo_partida),
+            f"lat_aerodromo_partida_input_{st.session_state.mapa_aerodromo_rev}",
+            "lat_aerodromo_partida",
             step=0.0001,
             format="%.6f",
-            key=f"lat_aerodromo_partida_input_{st.session_state.mapa_aerodromo_rev}"
         )
 
     with c_aero_lon:
-        lon_aerodromo = st.number_input(
+        lon_aerodromo = estado.espelho(
+            st.number_input,
             "Longitude do aeródromo de partida",
-            value=float(st.session_state.lon_aerodromo_partida),
+            f"lon_aerodromo_partida_input_{st.session_state.mapa_aerodromo_rev}",
+            "lon_aerodromo_partida",
             step=0.0001,
             format="%.6f",
-            key=f"lon_aerodromo_partida_input_{st.session_state.mapa_aerodromo_rev}"
         )
 
     st.session_state.lat_aerodromo_partida = float(lat_aerodromo)
@@ -2186,36 +2480,32 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         with st.expander("🔎 Debug da consulta DAA/QFE"):
             st.code(st.session_state.qfe_erro_debug)    
     with st.expander("Salvar novo perfil"):
-        with st.form("form_salvar_perfil_velame", clear_on_submit=True):
-            novo_nome = st.text_input(
+        with st.container(border=True):
+            novo_nome = estado.campo(
+                st.text_input,
                 "Nome do perfil",
-                placeholder="Ex: MMS 350, Phantom 360, Perfil teste..."
+                "velame__novo_nome",
+                "",
+                placeholder="Ex: MMS 350, Phantom 360, Perfil teste...",
             )
 
-            novo_ctehz = st.number_input(
+            novo_ctehz = estado.campo(
+                st.number_input,
                 "Constante Horizontal do perfil (kt)",
-                value=23.3,
+                "novo_perfil_ctehz",
+                23.3,
                 step=0.1,
-                key="novo_perfil_ctehz"
             )
 
-            novo_k = st.number_input(
-                "K do perfil (kft/h)",
-                value=40.6,
-                step=0.1,
-                key="novo_perfil_k"
+            novo_k = estado.campo(
+                st.number_input, "K do perfil (kft/h)", "novo_perfil_k", 40.6, step=0.1
             )
 
-            novo_fs = st.number_input(
-                "FS padrão do perfil (kft)",
-                value=2.0,
-                step=0.1,
-                key="novo_perfil_fs"
+            novo_fs = estado.campo(
+                st.number_input, "FS padrão do perfil (kft)", "novo_perfil_fs", 2.0, step=0.1
             )
 
-            salvar = st.form_submit_button("Salvar perfil")
-
-            if salvar:
+            if st.button("Salvar perfil", key="velame__salvar_perfil"):
                 if not novo_nome.strip():
                     st.error("Informe um nome para o perfil.")
                 else:
@@ -2230,6 +2520,9 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
 
                     salvar_perfis_velame(perfis)
 
+                    for chave in ("velame__novo_nome", "novo_perfil_ctehz",
+                                  "novo_perfil_k", "novo_perfil_fs"):
+                        estado.esquecer(chave)
                     st.success("Perfil salvo com sucesso.")
                     st.rerun()
 
@@ -2237,10 +2530,12 @@ if aba_ativa == "Cálculo da Distância para Velame Aberto":
         if len(perfis) <= 1:
             st.info("Há apenas o perfil padrão. Crie outro perfil antes de excluir.")
         else:
-            perfil_excluir = st.selectbox(
+            perfil_excluir = estado.campo(
+                st.selectbox,
                 "Escolha o perfil para excluir",
-                nomes_perfis,
-                key="perfil_excluir"
+                "perfil_excluir",
+                nomes_perfis[0],
+                opcoes=nomes_perfis,
             )
 
             if st.button("Excluir perfil"):
@@ -2317,12 +2612,14 @@ if aba_ativa == "Calculadora dos Pontos de Controle":
 
     st.markdown("### 2. Distância do ponto de controle")
 
-    distancia_pc_km = st.number_input(
+    distancia_pc_km = estado.campo(
+        st.number_input,
         "Distância do ponto de controle até o alvo (km)",
-        value=0.0,
+        "controle__distancia",
+        0.0,
         step=0.1,
         min_value=0.0,
-        help="Informe a distância em linha reta do ponto escolhido no terreno até o alvo."
+        help="Informe a distância em linha reta do ponto escolhido no terreno até o alvo.",
     )
 
     distancia_pc_nm = km_para_nm(distancia_pc_km)
@@ -2434,10 +2731,12 @@ if aba_ativa == "Calculadora dos Pontos de Controle":
                 help="Calculado a partir do D usado e média de ventos das camadas inferiores."
             )
             
-            observacao_pc = st.text_input(
+            observacao_pc = estado.campo(
+                st.text_input,
                 "Observação / Referência Visual",
+                "observacao_manual_pc",
+                "",
                 placeholder="Ex: Curva de rio, estrada de terra...",
-                key="observacao_manual_pc"
             )
             
             # Botão para salvar no banco
@@ -2481,21 +2780,25 @@ if aba_ativa == "Calculadora dos Pontos de Controle":
 
     if st.session_state.get("df_windgram") is not None and st.session_state.get("distancia_velame_aberto_nm", 0) > 0:
         
-        tipo_lancamento = st.radio(
+        tipo_lancamento = estado.campo(
+            st.radio,
             "Selecione o Tipo de Lançamento (Para Navegação):",
-            ["Lançamento de Nariz", "Lançamento de Cauda"],
+            "tipo_lanc_geral",
+            "Lançamento de Nariz",
+            opcoes=["Lançamento de Nariz", "Lançamento de Cauda"],
             horizontal=True,
-            key="tipo_lanc_geral"
         )
         
 # Parâmetros de Lançamento integrados (Aeronave, Inércia e Dispersão)
         st.markdown("#### Parâmetros da Aeronave e Dispersão")
         c_anv1, c_anv2 = st.columns(2)
         with c_anv1:
-            aeronave_kmz = st.selectbox(
+            aeronave_kmz = estado.campo(
+                st.selectbox,
                 "Aeronave",
-                ["C-105 Amazonas / KC-390", "C-95 Bandeirante", "C-98 Caravan", "Outra (Manual)"],
-                key="sel_aero_kmz"
+                "sel_aero_kmz",
+                AERONAVES_FOLDER[0],
+                opcoes=AERONAVES_FOLDER,
             )
         with c_anv2:
             if aeronave_kmz == "C-105 Amazonas / KC-390":
@@ -2511,14 +2814,20 @@ if aba_ativa == "Calculadora dos Pontos de Controle":
                 offset_inercia_kmz = 150.0
                 st.number_input("Velocidade (m/s)", value=45.0, disabled=True, key="num_aero_kmz3")
             else:
-                velocidade_anv_kmz = st.number_input("Velocidade (m/s)", value=70.0, step=1.0, key="num_aero_kmz4")
+                velocidade_anv_kmz = estado.campo(
+                    st.number_input, "Velocidade (m/s)", "num_aero_kmz4", 70.0, step=1.0
+                )
                 offset_inercia_kmz = 300.0
 
         c_disp1, c_disp2 = st.columns(2)
         with c_disp1:
-            num_blocos_kmz = st.number_input("Número de Blocos", min_value=1, value=1, step=1, key="nb_kmz_geral")
+            num_blocos_kmz = estado.campo(
+                st.number_input, "Número de Blocos", "nb_kmz_geral", 1, min_value=1, step=1
+            )
         with c_disp2:
-            int_blocos_kmz = st.number_input("Intervalo (s)", min_value=0.0, value=1.0, step=0.5, key="ib_kmz_geral")
+            int_blocos_kmz = estado.campo(
+                st.number_input, "Intervalo (s)", "ib_kmz_geral", 1.0, min_value=0.0, step=0.5
+            )
 
         dispersao_kmz_m = num_blocos_kmz * int_blocos_kmz * velocidade_anv_kmz
         deslocamento_total_m = offset_inercia_kmz + dispersao_kmz_m
@@ -3347,218 +3656,89 @@ if aba_ativa == "Folder do Piloto":
         st.caption("A aeronave só é usada para calcular o 1' fora; a velocidade não vai para o Folder.")
         c_anv_f1, c_anv_f2 = st.columns(2)
         with c_anv_f1:
-            aeronave_folder = st.selectbox(
+            aeronave_folder = estado.campo(
+                st.selectbox,
                 "Aeronave",
-                ["C-105 Amazonas / KC-390", "C-95 Bandeirante", "C-98 Caravan", "Outra (Manual)"],
-                key="sel_aero_folder"
+                "sel_aero_folder",
+                AERONAVES_FOLDER[0],
+                opcoes=AERONAVES_FOLDER,
             )
         with c_anv_f2:
-            if aeronave_folder == "C-105 Amazonas / KC-390":
-                velocidade_anv = 70.0
-            elif aeronave_folder == "C-95 Bandeirante":
-                velocidade_anv = 60.0
-            elif aeronave_folder == "C-98 Caravan":
-                velocidade_anv = 45.0
-            else:
-                velocidade_anv = st.number_input(
-                    "Velocidade para o cálculo do 1' fora (m/s)", value=70.0, step=1.0, key="num_aero_f4"
+            if aeronave_folder == "Outra (Manual)":
+                estado.campo(
+                    st.number_input,
+                    "Velocidade para o cálculo do 1' fora (m/s)",
+                    "num_aero_f4",
+                    70.0,
+                    step=1.0,
                 )
+        velocidade_anv = velocidade_do_folder()
         distancia_teorica_1_fora_m = velocidade_anv * 60
 
         st.caption(
             f"Distância teórica 1' fora: "
             f"{distancia_teorica_1_fora_m:,.0f} m".replace(",", ".")
         )
-        tipo_lancamento_folder = st.selectbox(
+        tipo_lancamento_folder = estado.campo(
+            st.selectbox,
             "Tipo de lançamento para o folder",
-            [
-                "Lançamento de Nariz",
-                "Lançamento de Cauda",
-                "Boca do Cone — PS 1",
-                "Boca do Cone — PS 2",
-            ],
-            key="folder_tipo_lancamento"
+            "folder_tipo_lancamento",
+            TIPOS_FOLDER[0],
+            opcoes=TIPOS_FOLDER,
         )
-        folder_launch_type, folder_ps_id = {
-            "Lançamento de Nariz": ("Nariz", "drag"),
-            "Lançamento de Cauda": ("Cauda", "drag"),
-            "Boca do Cone — PS 1": ("Boca do Cone", "drag_1"),
-            "Boca do Cone — PS 2": ("Boca do Cone", "drag_2"),
-        }[tipo_lancamento_folder]
         latest_dkva = st.session_state.get("dkva_latest", {})
-        available_points = latest_dkva.get("points_by_type", {}).get(folder_launch_type, [])
-        folder_point = next(
-            (
-                point for point in available_points
-                if point["segment_id"] == folder_ps_id
-            ),
-            None,
-        )
-        if folder_point is None and latest_dkva.get("points_by_type"):
+        if ponto_dkva_do_folder(tipo_lancamento_folder) is None and latest_dkva.get("points_by_type"):
             st.warning(
                 "Calcule novamente o DKVA para disponibilizar o PS selecionado no Folder."
             )
 
-        formato_coord_folder = st.selectbox(
+        estado.campo(
+            st.selectbox,
             "Escolha o formato da coordenada que vai para o Folder",
-            [
-                "GMD - Graus e minutos decimais",
-                "GMS - Graus, minutos e segundos",
-                "GD - Graus decimais"
-            ],
-            index=0,
-            key="formato_coord_folder"
+            "formato_coord_folder",
+            FORMATOS_FOLDER[0],
+            opcoes=FORMATOS_FOLDER,
         )
 
         st.markdown("### Referências 4' fora / 1' fora / PS")
 
-        # --- CÁLCULO DO 1' FORA AUTOMÁTICO COM BLINDAGEM DE SESSÃO ---
-        lat_1_fora_calc, lon_1_fora_calc = None, None
-
-        if folder_point is not None:
-            folder_ps = folder_point["coordinates"]
-            one_out = one_minute_out(
-                folder_ps[0],
-                folder_ps[1],
-                velocidade_anv,
-                folder_point["entry_heading_magnetic"],
-                latest_dkva["declination"],
-            )
-            lat_1_fora_calc, lon_1_fora_calc = one_out["coordinate"]
-        elif not latest_dkva.get("points_by_type") and "ps_lat" in st.session_state and "ps_lon" in st.session_state:
-            folder_ps = (float(st.session_state.ps_lat), float(st.session_state.ps_lon))
-            az_vento_verdadeiro = float(st.session_state.get("direcao_vento_verdadeira_kmz", 0.0))
-            
-            # Avião voa do 1' fora para o PS. Retrocedemos do PS para achar o 1' fora.
-            if tipo_lancamento_folder == "Lançamento de Nariz":
-                az_para_1_fora = contra_azimute(az_vento_verdadeiro) # Correção aplicada
-            else:
-                az_para_1_fora = az_vento_verdadeiro # Correção aplicada
-                
-            lat_1_fora_calc, lon_1_fora_calc = calcular_coordenada_destino(
-                float(st.session_state.ps_lat), 
-                float(st.session_state.ps_lon), 
-                distancia_teorica_1_fora_m / 1000.0, 
-                az_para_1_fora
-            )
-        else:
-            folder_ps = None
-
-        if lat_1_fora_calc is not None and lon_1_fora_calc is not None:
-            st.session_state["folder_lat_1_fora"] = formatar_lat_por_formato(
-                lat_1_fora_calc,
-                formato_coord_folder
-            )
-
-            st.session_state["folder_lon_1_fora"] = formatar_lon_por_formato(
-                lon_1_fora_calc,
-                formato_coord_folder
-            )
-        # -------------------------------------------------------------
+        dados_folder, folder_ps = montar_dados_folder()
 
         ref1, ref2, ref3 = st.columns(3)
 
         with ref1:
             st.markdown("#### 4' FORA")
-            lat_4_fora = st.text_input("Latitude 4' fora", value="-", key="folder_lat_4_fora")
-            lon_4_fora = st.text_input("Longitude 4' fora", value="-", key="folder_lon_4_fora")
+            estado.campo(st.text_input, "Latitude 4' fora", "folder_lat_4_fora", "-")
+            estado.campo(st.text_input, "Longitude 4' fora", "folder_lon_4_fora", "-")
 
         with ref2:
             st.markdown("#### 1' FORA")
             st.info(f"Distância teórica: {distancia_teorica_1_fora_m:,.0f} m".replace(",", "."))
-            
-            # Como forçamos a memória ali em cima, elas vão carregar preenchidas sozinhas!
-            lat_1_fora = st.text_input("Latitude 1' fora", key="folder_lat_1_fora")
-            lon_1_fora = st.text_input("Longitude 1' fora", key="folder_lon_1_fora")
+
+            # Preenchidas sozinhas quando há PS calculado (ver montar_dados_folder).
+            estado.campo(st.text_input, "Latitude 1' fora", "folder_lat_1_fora", "")
+            estado.campo(st.text_input, "Longitude 1' fora", "folder_lon_1_fora", "")
 
         with ref3:
             st.markdown("#### PONTO DE SAÍDA - PS")
             if folder_ps is not None:
-                ps_lat_dm = formatar_lat_por_formato(
-                    float(folder_ps[0]),
-                    formato_coord_folder
-                )
-
-                ps_lon_dm = formatar_lon_por_formato(
-                    float(folder_ps[1]),
-                    formato_coord_folder
-                )
                 st.success("PS carregado automaticamente.")
-                st.write(f"Latitude: **{ps_lat_dm}**")
-                st.write(f"Longitude: **{ps_lon_dm}**")
+                st.write(f"Latitude: **{dados_folder['ps_lat_dm']}**")
+                st.write(f"Longitude: **{dados_folder['ps_lon_dm']}**")
             else:
-                ps_lat_dm = ""
-                ps_lon_dm = ""
                 st.warning("PS ainda não registrado. Gere o KMZ ou registre o PS antes.")
-        declinacao_ref = float(
-            st.session_state.get(
-                "declinacao_usada",
-                st.session_state.get("declinacao", 0.0)
-            ) or 0.0
-        )
 
-        direcao_base_verdadeira = float(
-            st.session_state.get(
-                "direcao_vento_verdadeira_kmz",
-                0.0
-            )
-        )
-
-        if folder_point is not None:
-            eixo_lancamento = folder_point["entry_heading_magnetic"]
-            eixo_navegacao = latest_dkva["navigation_magnetic"]
-        else:
-            eixo_nariz = verdadeiro_para_magnetico(
-                direcao_base_verdadeira,
-                declinacao_ref
-            )
-            eixo_cauda = contra_azimute(eixo_nariz)
-            if tipo_lancamento_folder == "Lançamento de Nariz":
-                eixo_lancamento = eixo_nariz
-            else:
-                eixo_lancamento = eixo_cauda
-            eixo_navegacao = eixo_cauda
-
-        coord_zl = formatar_coord_por_formato(
-            float(st.session_state.lat),
-            float(st.session_state.lon),
-            formato_coord_folder
-        )
-
-        altitude_zl_ft = float(st.session_state.get("altitude_ft", 0.0))
-        altura_lancamento_ft = st.session_state.get("altura_saida_ft")
-        altitude_aerodromo_ft = st.session_state.get("altitude_aerodromo_partida_ft")
-        base_nuvens_ft = st.number_input(
+        estado.campo(
+            st.number_input,
             "Base mínima das nuvens (ft)",
+            "folder_base_nuvens",
+            None,
             min_value=0,
-            value=None,
             step=100,
-            key="folder_base_nuvens",
             placeholder="Preencher",
         )
+        dados_folder, folder_ps = montar_dados_folder()
 
-        def fmt_ft(valor):
-            if valor is None:
-                return ""
-            return f"{valor:,.0f} ft".replace(",", "X").replace(".", ",").replace("X", ".")
-
-        dados_folder = {
-            "localidade": st.session_state.get("localidade_alvo", ""),
-            "coord_zl": coord_zl,
-            "eixo_lancamento": f"{eixo_lancamento:.0f}°",
-            "eixo_navegacao": f"{eixo_navegacao:.0f}°",
-            "distancia_1_fora": f"{distancia_teorica_1_fora_m:,.0f} m".replace(",", "."),
-            "altitude_zl_ft": fmt_ft(altitude_zl_ft),
-            "altitude_aerodromo_ft": fmt_ft(altitude_aerodromo_ft),
-            "altura_lancamento_ft": fmt_ft(altura_lancamento_ft),
-            "base_nuvens_ft": fmt_ft(base_nuvens_ft),
-            "lat_4_fora": lat_4_fora,
-            "lon_4_fora": lon_4_fora,
-            "lat_1_fora": lat_1_fora,
-            "lon_1_fora": lon_1_fora,
-            "ps_lat_dm": ps_lat_dm,
-            "ps_lon_dm": ps_lon_dm,
-        }
         st.markdown("### Prévia dos dados")
 
         c1, c2 = st.columns(2)
@@ -3596,12 +3776,76 @@ if aba_ativa == "Folder do Piloto":
                 key="btn_download_folder_final"
             )
 # =====================================================
+# EXPORTAÇÃO PARA EXCEL
+# =====================================================
+
+SECOES_DA_ABA = {
+    "Planejamento / Windgram": (["dados", "camadas"], "Dados do Salto e Camadas"),
+    "Cálculo da Distância para Velame Aberto": (["ps"], "PS"),
+    "Calculadora dos Pontos de Controle": (["ps"], "PS e Pontos de Controle"),
+    "Salto sobre o Alvo (DKVA)": (["dkva"], "DKVA"),
+    "Divisão das Equipes": (["equipes"], "Divisão das Equipes"),
+    "Ajuste de DAA": (["daa"], "Ajuste de DAA"),
+    "Folder do Piloto": (["folder"], "Folder do Piloto"),
+}
+
+
+def _d_desatualizado():
+    resultado = st.session_state.get("resultado_velame")
+    return bool(resultado) and resultado["entrada"] != entrada_do_d()
+
+
+def exportar_excel(chaves, quando):
+    contexto = {
+        "limites": limites_do_planejamento,
+        "trechos": trechos_da_fase,
+        "fases": ("Vento de solo (desprezado)", CANOPY, COMMAND, FREE_FALL, "Acima da saída"),
+        "direcao_ponderada": media_circular_ponderada,
+        "folder": montar_dados_folder,
+        "alternativa": ALTERNATIVA_LANCAMENTO,
+        "aeronaves_folder": AERONAVES_FOLDER,
+        "d_desatualizado": _d_desatualizado,
+    }
+    return gerar_xlsx([relatorio.montar(chave, contexto) for chave in chaves], quando)
+
+
+agora = datetime.now()
+st.session_state.pop("exportacao_aba", None)
+if aba_ativa in SECOES_DA_ABA:
+    chaves_da_aba, assunto = SECOES_DA_ABA[aba_ativa]
+    st.session_state.exportacao_aba = exportar_excel(chaves_da_aba, agora)
+    st.divider()
+    st.download_button(
+        "📊 Exportar esta aba (Excel)",
+        data=st.session_state.exportacao_aba,
+        file_name=nome_arquivo(assunto, agora),
+        mime=MIME_XLSX,
+        key="download_excel_aba",
+        on_click="ignore",
+    )
+
+st.session_state.exportacao_completa = exportar_excel(list(relatorio.SECOES), agora)
+
+# =====================================================
 # BARRA LATERAL: EXPORTAÇÃO DA MISSÃO (BACKUP)
 # =====================================================
 
 st.sidebar.markdown("---")
+with st.sidebar:
+    estado.botao_limpar(preservar=("aba_ativa_principal",))
+
+st.sidebar.markdown("---")
 st.sidebar.markdown("### 💾 Arquivo de Missão")
 st.sidebar.caption("Exporte todos os dados calculados para arquivamento ou análise pós-salto (AAR).")
+st.sidebar.download_button(
+    "📊 Exportar planejamento completo (Excel)",
+    data=st.session_state.exportacao_completa,
+    file_name=nome_arquivo("Planejamento completo", agora),
+    mime=MIME_XLSX,
+    key="download_excel_completo",
+    on_click="ignore",
+    use_container_width=True,
+)
 
 def gerar_relatorio_txt():
     import datetime

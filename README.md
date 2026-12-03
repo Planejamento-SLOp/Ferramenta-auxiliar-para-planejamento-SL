@@ -5,7 +5,7 @@ Aplicativo Streamlit de apoio ao planejamento, sem substituir a doutrina, as fon
 ## Abas adicionadas
 
 - **Salto sobre o Alvo (DKVA):** reutiliza o Windgram processado, permite selecionar camadas, calcula velame e queda livre, edita azimute/comprimento de cada segmento, apresenta os PS/limites, mapa satelital e downloads KMZ por modalidade. A aeronave e os parâmetros dos paraquedas são editáveis. O eixo de pouso verde e o bloco de aeródromo/diferença altimétrica foram mantidos.
-- **Divisão das Equipes:** permite editar saltadores, ordenar por modalidade, trabalho, velame e peso, atribuir alturas em passos de 500 ft respeitando mínimos, e exportar CSV/XLSX. Informe o máximo por passagem definido pelo MSL.
+- **Divisão das Equipes:** permite editar saltadores, ordenar por modalidade, trabalho, velame e peso, atribuir alturas em passos de 500 ft respeitando mínimos, e exportar em Excel formatado. Informe o máximo por passagem definido pelo MSL.
 - **Ajuste de DAA:** reutiliza as altitudes e a pressão disponíveis na sessão, permite edição/consulta de PS e calcula ajustes para Cypres, Vigil e variantes militares.
 - **Planejamento SLOp:** o acesso remoto depende de implantação privada configurada; a execução local permanece restrita a loopback por padrão.
 
@@ -87,6 +87,13 @@ Premissas confirmadas pelo usuário em 2026-12-03
 - Planejamento: a direção de referência do velame aberto continua ponderada pela velocidade.
 
 Divergências não alteradas: DKVA calcula o velame por (Δh/Vv)(V−W)·0,75 e o manual (p. 102) por D = 25·V·A; a aba de Pontos de Controle usa arrasto de 150 m para o C-95 e o manual cita 300 m.
+
+## Dados preenchidos e exportação para Excel
+
+- `estado.py`: armazenamento central do planejamento em `st.session_state["plan"]`. Os valores permanecem ao trocar de aba; **Limpar planejamento** (menu lateral, com confirmação) é a forma de apagá-los. Recarregar o navegador (F5), fechar a aba ou a suspensão do app hospedado encerram a sessão e os dados.
+- Campo novo: use `estado.campo` (ou `estado.compartilhado`/`estado.espelho`) e `estado.tabela` em vez do widget direto, sem `value=` fixo.
+- `relatorio.py` monta o conteúdo de cada planilha e `export_excel.py` aplica o padrão visual. Há exportação da aba atual e do planejamento completo (`.xlsx`).
+- Testes: `python -m pytest -q tests/test_estado.py tests/test_persistencia.py tests/test_export_excel.py tests/test_exportacao_app.py`.
 
 ## Dados externos e webhook
 
