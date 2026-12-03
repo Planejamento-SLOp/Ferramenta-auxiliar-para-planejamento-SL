@@ -22,6 +22,50 @@ CATEGORY_MINIMUMS = {
 }
 
 
+TRABALHO_SLOP = "SLOP"
+VELAME_SLOP = "OPERACIONAL VP 300"
+
+
+def rows_turned_slop(before, after):
+    """Rotulos das linhas de `after` cujo trabalho acabou de passar a SLOP.
+
+    Linha que acabou de chegar so entra se ainda estiver sem velame, para nao
+    desfazer uma escolha ja feita.
+
+    before e after sao {rotulo da linha: dados}. A linha anterior de cada saltador
+    e procurada primeiro por linha identica, depois pela identificacao e so entao
+    pela posicao (renomeacao): excluir uma linha muda a posicao das de baixo.
+    """
+    unused = dict(before)
+    previous = {}
+    for same in (
+        lambda old, new: old == new,
+        lambda old, new: bool(new.get("identificacao"))
+        and old.get("identificacao") == new.get("identificacao"),
+        None,
+    ):
+        for label, row in after.items():
+            if label in previous:
+                continue
+            if same is None:
+                found = label if label in unused else None
+            else:
+                candidates = [label, *unused] if label in unused else list(unused)
+                found = next((key for key in candidates if same(unused[key], row)), None)
+            if found is not None:
+                previous[label] = unused.pop(found)
+    turned = []
+    for label, row in after.items():
+        if row.get("trabalho_ql") != TRABALHO_SLOP:
+            continue
+        if label not in previous:
+            if not row.get("velame"):
+                turned.append(label)
+        elif previous[label].get("trabalho_ql") != TRABALHO_SLOP:
+            turned.append(label)
+    return turned
+
+
 def _normalized(value):
     value = unicodedata.normalize("NFKD", str(value))
     return "".join(character for character in value if not unicodedata.combining(character)).upper().strip()

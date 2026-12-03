@@ -95,12 +95,15 @@ def espelho(widget, rotulo, chave, fonte, *, converter=float, **kwargs):
     return widget(rotulo, key=chave, on_change=gravar, **kwargs)
 
 
-def tabela(nome, dados, *, depende_de=None, **kwargs):
+def tabela(nome, dados, *, depende_de=None, ajustar=None, **kwargs):
     """st.data_editor que preserva linhas adicionadas, removidas e editadas.
 
     O estado do widget guarda so as edicoes sobre a base recebida; por isso a base
     fica congelada enquanto o widget existe e passa a ser a tabela salva quando ele
     precisa ser recriado.
+
+    ajustar(antes, depois): preenchimento automatico depois de uma edicao; devolve a
+    tabela ajustada (o editor e recriado com ela) ou None se nao ha o que mudar.
     """
     if TABELAS not in st.session_state:
         st.session_state[TABELAS] = {}
@@ -123,7 +126,13 @@ def tabela(nome, dados, *, depende_de=None, **kwargs):
             "chave": f"{nome}__{geracao}_{revisao}",
         }
         controles[nome] = controle
+    antes = valor(nome, None, depende_de) if vivo else None
     editada = st.data_editor(controle["base"], key=controle["chave"], **kwargs)
+    if ajustar is not None and antes is not None:
+        ajustada = ajustar(antes, editada)
+        if ajustada is not None:
+            recriar_tabela(nome, ajustada, depende_de)
+            st.rerun()
     definir(nome, editada.copy(), depende_de)
     return editada
 

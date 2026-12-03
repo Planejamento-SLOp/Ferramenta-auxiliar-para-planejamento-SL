@@ -346,6 +346,10 @@ def divisao_das_equipes(ctx):
             observacoes.append(
                 "ATENÇÃO: há alturas de comandamento ainda não aplicadas à ordem de saída."
             )
+    if r["incompletos"]:
+        observacoes.append(
+            "ATENÇÃO: Fora da divisão por dados incompletos: " + ", ".join(r["incompletos"])
+        )
     sugestao = sugerir_maximo(
         r["membros"], r["tipo"], r["intervalo"], r["aeronave"], ctx["direcao_ponderada"]
     )

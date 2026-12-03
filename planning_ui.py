@@ -56,11 +56,13 @@ from daa import (
 from equipes import (
     CANOPY_SCALE,
     CATEGORY_MINIMUMS,
+    VELAME_SLOP,
     WORK_SCALE,
     check_launch_order,
     minimum_command_height,
     order_by_command,
     plan_passages,
+    rows_turned_slop,
     sort_team,
     suggest_max_per_passage,
     validate_command_height_edits,
@@ -1654,6 +1656,23 @@ JUMP_SITUATIONS = [
 ]
 
 
+def _velame_do_slop(antes, depois):
+    """Tabela com o velame preenchido para quem acabou de passar a SLOP, ou None."""
+    def linhas(frame):
+        return frame.astype(object).where(pd.notna(frame), None).to_dict("index")
+
+    novos = [
+        rotulo for rotulo in rows_turned_slop(linhas(antes), linhas(depois))
+        if depois.at[rotulo, "velame"] != VELAME_SLOP
+    ]
+    if not novos:
+        return None
+    ajustada = depois.copy()
+    ajustada["velame"] = ajustada["velame"].astype(object)
+    ajustada.loc[novos, "velame"] = VELAME_SLOP
+    return ajustada
+
+
 def _membros(members_df):
     members = members_df.astype(object).where(pd.notna(members_df), None).to_dict("records")
     members = [m for m in members if str(m.get("identificacao") or "").strip()]
@@ -1675,6 +1694,11 @@ def _incompletos(members):
         or not member.get("velame")
         or member.get("peso_kg") is None
     ]
+
+
+def _completos(members):
+    missing = set(_incompletos(members))
+    return [member for member in members if member["identificacao"] not in missing]
 
 
 def _ordenados(members, launch_type, jump_situation):
@@ -1860,7 +1884,8 @@ def calcular_equipes():
     if not members:
         raise SecaoIndisponivel("Nenhum saltador na tabela da aba Divisão das Equipes.")
     missing = _incompletos(members)
-    if missing:
+    members = _completos(members)
+    if not members:
         raise SecaoIndisponivel(
             "Complete categoria, trabalho, velame e peso para: " + ", ".join(missing)
         )
@@ -1879,7 +1904,7 @@ def calcular_equipes():
         "tipo": launch_type, "situacao": situation, "altura_saida": exit_height,
         "intervalo": interval, "aeronave": aircraft, "maximo": maximum, "passagens": count,
         "linhas": [], "resumo": [], "alertas": [], "preliminar": None, "ordem_pendente": False,
-        "membros": members,
+        "membros": members, "incompletos": missing,
     }
     if maximum is None and not count:
         result["preliminar"] = _ordem_preliminar(ordered)
@@ -1963,15 +1988,16 @@ def render_teams(weighted_direction):
     members_df = estado.tabela(
         "equipes_membros",
         initial,
+        ajustar=_velame_do_slop,
         num_rows="dynamic",
         hide_index=True,
         use_container_width=True,
         column_config={
             "identificacao": st.column_config.TextColumn("Nome / identificação", required=True),
-            "categoria": st.column_config.SelectboxColumn("Categoria", options=categories, required=True),
-            "trabalho_ql": st.column_config.SelectboxColumn("Trabalho em QL", options=WORK_SCALE, required=True),
-            "velame": st.column_config.SelectboxColumn("Velame", options=CANOPY_SCALE, required=True),
-            "peso_kg": st.column_config.NumberColumn("Peso (kg)", min_value=1.0, step=1.0, required=True),
+            "categoria": st.column_config.SelectboxColumn("Categoria", options=categories),
+            "trabalho_ql": st.column_config.SelectboxColumn("Trabalho em QL", options=WORK_SCALE),
+            "velame": st.column_config.SelectboxColumn("Velame", options=CANOPY_SCALE),
+            "peso_kg": st.column_config.NumberColumn("Peso (kg)", min_value=1.0, step=1.0),
             "tandem": st.column_config.CheckboxColumn("Tandem", default=False),
             "bloco": st.column_config.TextColumn("Bloco"),
             "passagem": st.column_config.NumberColumn("Passagem (manual)", min_value=1, step=1),
@@ -2015,11 +2041,10 @@ def render_teams(weighted_direction):
     )
 
     suggestion = None
-    if input_members and not _incompletos(input_members):
-        _ordenados(input_members, launch_type, jump_situation)  # preenche o minimo de cada um
-        suggestion = sugerir_maximo(
-            input_members, launch_type, interval, aircraft, weighted_direction
-        )
+    complete = _completos(input_members)
+    if complete:
+        _ordenados(complete, launch_type, jump_situation)  # preenche o minimo de cada um
+        suggestion = sugerir_maximo(complete, launch_type, interval, aircraft, weighted_direction)
         st.markdown(texto_da_sugestao(suggestion, float(interval), aircraft))
         if suggestion["maximo"]:
             st.button(
@@ -2042,8 +2067,11 @@ def render_teams(weighted_direction):
 
     missing = _incompletos(input_members)
     if missing:
+        # quem esta incompleto fica fora da divisao ate ser preenchido
         st.error("Complete categoria, trabalho, velame e peso para: " + ", ".join(missing))
-        return
+        input_members = _completos(input_members)
+        if not input_members:
+            return
 
     ordered = _ordenados(input_members, launch_type, jump_situation)
 

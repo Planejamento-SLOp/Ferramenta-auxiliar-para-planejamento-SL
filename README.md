@@ -75,6 +75,7 @@ O Community Cloud processará dados enviados pelo usuário e o webhook, se habil
 - A Divisão das Equipes trata cada passagem como um lançamento (ordem, blocos e alturas refeitos); o comandamento começa no mínimo aplicável.
 - Ordem de saída: só no Nariz, ao clicar em **Aplicar ordem**, quem comanda mais baixo sai primeiro (`equipes.order_by_command`); alturas iguais seguem a doutrina. Cauda e Boca do Cone seguem apenas a doutrina. Tandem é sempre o último e não divide bloco com os demais.
 - Máximo sugerido por passagem (`equipes.suggest_max_per_passage`): modelo de apoio da dispersão máxima do DKVA, pelo saltador de menor alcance, um por bloco; sem V/G de algum velame não há sugestão. Validar com o MSL.
+- Ao passar o trabalho de um saltador para SLOP, o velame vira OPERACIONAL VP 300; a troca manual posterior é mantida.
 - Folder do Piloto: altura de lançamento, base mínima das nuvens e alternativa "Luz Verde sobre o PS".
 - Testes dos casos A–G: `python -m pytest -q tests/test_casos_camadas.py`.
 
