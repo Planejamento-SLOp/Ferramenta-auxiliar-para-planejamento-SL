@@ -1,3 +1,4 @@
+import hashlib
 import math
 
 import folium
@@ -58,8 +59,10 @@ from equipes import (
     WORK_SCALE,
     check_launch_order,
     minimum_command_height,
+    order_by_command,
     plan_passages,
     sort_team,
+    suggest_max_per_passage,
     validate_command_height_edits,
 )
 from kml_export import export_kmz, export_kmz_folders
@@ -753,8 +756,11 @@ def _dkva_linhas_ps(records, va_direction, va_direction_magnetic, ql_direction,
     ]
 
 
-def calcular_dkva(weighted_direction):
-    """Mesmo calculo da aba DKVA a partir do armazenamento central, sem desenhar nada."""
+def calcular_dkva(weighted_direction, parachute=None, command_ft=None):
+    """Mesmo calculo da aba DKVA a partir do armazenamento central, sem desenhar nada.
+
+    parachute e command_ft substituem os da aba (alcance de um saltador especifico).
+    """
     state = st.session_state
     wind_df = state.get("df_windgram")
     if wind_df is None or wind_df.empty:
@@ -767,15 +773,19 @@ def calcular_dkva(weighted_direction):
         raise SecaoIndisponivel("Tabela de velames inválida: " + " ".join(errors))
     names = list(catalog)
     default_parachute = "VP 300" if "VP 300" in names else names[0]
-    parachute = estado.saneado(
-        estado.valor("dkva_parachute", default_parachute), default_parachute, names
-    )
+    if parachute is None:
+        parachute = estado.saneado(
+            estado.valor("dkva_parachute", default_parachute), default_parachute, names
+        )
+    elif parachute not in names:
+        raise SecaoIndisponivel(f"Velame {parachute} sem V e G na Tabela técnica.")
     data = catalog[parachute]
     if data["speed_kt"] is None or data["glide"] is None:
         raise SecaoIndisponivel(f"V ou G de {parachute} está [A CONFIRMAR].")
     va_speed, glide = float(data["speed_kt"]), float(data["glide"])
     target_ft = float(state.get("altitude_ft", 0.0))
-    command_ft = estado.valor("missao__comandamento", float(state.get("altura_comandamento_ft", 5500.0)))
+    if command_ft is None:
+        command_ft = estado.valor("missao__comandamento", float(state.get("altura_comandamento_ft", 5500.0)))
     launch_ft = estado.valor("missao__saida", float(state.get("altura_saida_ft", 10300.0)))
     minimum_over_target = estado.valor("dkva_min_over_target", 1500.0)
 
@@ -1620,7 +1630,9 @@ def _member_minimum(member, jump_situation):
     )
 
 
-def _rationale(member, launch_type, previous=None):
+def _rationale(member, launch_type, previous=None, height=None):
+    if member["ordem"] < member.get("ordem_doutrinaria", member["ordem"]):
+        return f"Ordem ajustada pela altura de comandamento ({height} ft)."
     if bool(member.get("tandem")):
         return "TANDEM: último da equipe e destinado à última passagem."
     work = member.get("trabalho_ql", "—")
@@ -1709,9 +1721,98 @@ def _resumo_passagem(number, group, interval, aircraft_speed):
     }
 
 
+def _comandamento(member, edits):
+    """Valor do campo de altura: o informado pelo MSL ou, sem edicao, o minimo aplicavel."""
+    return int(edits.get(member["_member_key"], int(member["_minimum"])))
+
+
+ORDEM_APLICADA = "equipes_ordem_aplicada"  # alturas no ultimo clique em "Aplicar ordem"
+
+
+def _por_altura(placed, edits, applied):
+    return order_by_command(
+        placed, lambda member: applied.get(member["_member_key"], _comandamento(member, edits))
+    )
+
+
+def _em_ordem_de_saida(placed, edits, launch_type):
+    """Unica ordenacao usada pela tela, pela exportacao e pelo relatorio.
+
+    Fora do Nariz, ou antes de "Aplicar ordem", vale a ordem doutrinaria.
+    """
+    applied = st.session_state.get(ORDEM_APLICADA)
+    if launch_type != "Nariz" or applied is None:
+        return [{**member, "ordem_doutrinaria": member["ordem"]} for member in placed]
+    return _por_altura(placed, edits, applied)
+
+
+def _ordem_pendente(doctrine, shown, edits, launch_type):
+    """True quando as alturas atuais pedem uma ordem diferente da mostrada."""
+    if launch_type != "Nariz":
+        return False
+    wanted = _por_altura(doctrine, edits, {})
+    return [m["_member_key"] for m in wanted] != [m["_member_key"] for m in shown]
+
+
+def _aplicar_ordem(placed):
+    edits = st.session_state.get("equipes_commandamento_edits", {})
+    st.session_state[ORDEM_APLICADA] = {
+        member["_member_key"]: _comandamento(member, edits) for member in placed
+    }
+
+
+def sugerir_maximo(members, launch_type, interval, aircraft_name, weighted_direction):
+    """Maximo sugerido por passagem, com o alcance calculado como na aba DKVA."""
+    edits = st.session_state.get("equipes_commandamento_edits", {})
+    team = [{
+        "identificacao": member["identificacao"], "velame": member["velame"],
+        "altura_comandamento_ft": _comandamento(member, edits),
+    } for member in members]
+
+    def reach(model, height):
+        try:
+            result = calcular_dkva(weighted_direction, parachute=model, command_ft=float(height))
+        except SecaoIndisponivel as exc:
+            raise ValueError(str(exc)) from exc
+        return result["latest"]["va_m"], result["margin_m"]
+
+    return suggest_max_per_passage(
+        team, launch_type, float(interval), float(AIRCRAFT[aircraft_name]["speed_ms"]), reach,
+    )
+
+
+def texto_da_sugestao(suggestion, interval, aircraft_name):
+    if suggestion["maximo"] is None:
+        return f"Máximo sugerido indisponível — {suggestion['motivo']}"
+    speed = AIRCRAFT[aircraft_name]["speed_ms"]
+    return (
+        f"Máximo sugerido por passagem: **{suggestion['maximo']}** saltadores, um por bloco "
+        f"(modelo de apoio — validar com o MSL). Limita: {suggestion['limitante']} "
+        f"({suggestion['velame']}, comandamento {suggestion['altura_ft']} ft), velame aberto "
+        f"{suggestion['va_m']:.0f} m; dispersão máxima {math.floor(suggestion['dispersao_m'])} m "
+        f"÷ ({interval:g} s × {speed:g} m/s)."
+    )
+
+
+def alertas_da_sugestao(suggestion, rows_summary):
+    """Passagens com mais blocos do que o sugerido para todos alcancarem a area de pouso."""
+    if suggestion is None or suggestion["maximo"] is None:
+        return {}
+    return {
+        item["Passagem"]: (
+            f"{item['Blocos (NB)']} blocos, acima dos {suggestion['maximo']} sugeridos para todos "
+            "alcançarem a área de pouso."
+        )
+        for item in rows_summary if item["Blocos (NB)"] > suggestion["maximo"]
+    }
+
+
 def _linha_saltador(number, member, edits, launch_type, interval, previous):
     minimum = int(member["_minimum"])
-    value = int(edits.get(member["_member_key"], minimum))
+    value = _comandamento(member, edits)
+    ordered_by = member.get("altura_ordem_ft")
+    if previous is not None and previous.get("altura_ordem_ft") != ordered_by:
+        previous = None  # o desempate por peso so vale entre alturas iguais
     return {
         "Passagem": number,
         "Bloco": member["bloco_numero"],
@@ -1726,7 +1827,7 @@ def _linha_saltador(number, member, edits, launch_type, interval, previous):
         "Sugerido (ft AGL)": member["sugerido_ft"],
         "Altura comandamento (ft AGL)": value,
         "Situação": "ABAIXO DO MÍNIMO" if value < minimum else "OK",
-        "Justificativa": _rationale(member, launch_type, previous),
+        "Justificativa": _rationale(member, launch_type, previous, ordered_by),
     }
 
 
@@ -1744,7 +1845,9 @@ def _valores_passagem(group, rows):
 
 
 def _alertas_passagem(values, launch_type, exit_height):
-    return check_launch_order(values, launch_type) + [
+    # No Nariz, comandar mais baixo que quem sai antes nao e erro: basta aplicar a ordem.
+    order_alerts = [] if launch_type == "Nariz" else check_launch_order(values, launch_type)
+    return order_alerts + [
         error for error in validate_command_height_edits(values, exit_height)
         if "abaixo do mínimo" not in error
     ]
@@ -1775,16 +1878,19 @@ def calcular_equipes():
     result = {
         "tipo": launch_type, "situacao": situation, "altura_saida": exit_height,
         "intervalo": interval, "aeronave": aircraft, "maximo": maximum, "passagens": count,
-        "linhas": [], "resumo": [], "alertas": [], "preliminar": None,
+        "linhas": [], "resumo": [], "alertas": [], "preliminar": None, "ordem_pendente": False,
+        "membros": members,
     }
     if maximum is None and not count:
         result["preliminar"] = _ordem_preliminar(ordered)
         return result
-    placed = plan_passages(
+    edits = st.session_state.get("equipes_commandamento_edits", {})
+    doctrine = plan_passages(
         members, launch_type, int(estado.valor("equipes_altura_base", 5500)),
         max_per_passage=maximum, passage_count=count or None,
     )
-    edits = st.session_state.get("equipes_commandamento_edits", {})
+    placed = _em_ordem_de_saida(doctrine, edits, launch_type)
+    result["ordem_pendente"] = _ordem_pendente(doctrine, placed, edits, launch_type)
     passages = {}
     for member in placed:
         passages.setdefault(member["passagem_atribuida"], []).append(member)
@@ -1807,7 +1913,11 @@ def calcular_equipes():
     return result
 
 
-def render_teams():
+def _usar_sugestao(number):
+    estado.definir("equipes_max_passagem_text", str(number))
+
+
+def render_teams(weighted_direction):
     st.subheader("DIVISÃO DAS EQUIPES")
     st.warning("A ordenação é uma sugestão para revisão do MSL; confirme os critérios, mínimos e restrições da ZL.")
     with st.expander("Tabela técnica única de velames — DKVA e Divisão das Equipes"):
@@ -1904,6 +2014,19 @@ def render_teams():
         help="Premissa editável; a altura final nunca será menor que o mínimo individual.",
     )
 
+    suggestion = None
+    if input_members and not _incompletos(input_members):
+        _ordenados(input_members, launch_type, jump_situation)  # preenche o minimo de cada um
+        suggestion = sugerir_maximo(
+            input_members, launch_type, interval, aircraft, weighted_direction
+        )
+        st.markdown(texto_da_sugestao(suggestion, float(interval), aircraft))
+        if suggestion["maximo"]:
+            st.button(
+                "Usar o máximo sugerido", key="equipes_usar_sugerido",
+                on_click=_usar_sugestao, args=(suggestion["maximo"],),
+            )
+
     st.markdown("#### Orientações de execução")
     st.info(
         "Intervalo orientativo entre saídas: 3–5 s. Track perpendicular ao eixo da aeronave; "
@@ -1942,7 +2065,7 @@ def render_teams():
     )
     _render_passages(
         placed, launch_type, exit_height, max_per_passage,
-        float(interval), float(AIRCRAFT[aircraft]["speed_ms"]),
+        float(interval), float(AIRCRAFT[aircraft]["speed_ms"]), suggestion,
     )
 
 
@@ -1956,7 +2079,8 @@ def _store_command(member_key):
     st.session_state.equipes_commandamento_edits = edits
 
 
-def _render_passages(placed, launch_type, exit_height, max_per_passage, interval, aircraft_speed):
+def _render_passages(placed, launch_type, exit_height, max_per_passage, interval, aircraft_speed,
+                     suggestion=None):
     st.markdown("#### Ordem de saída e comandamento por passagem")
     st.caption(
         "O campo começa no mínimo aplicável. A coluna Sugerido escalona os grupos de 500 ft "
@@ -1967,11 +2091,27 @@ def _render_passages(placed, launch_type, exit_height, max_per_passage, interval
         st.session_state.equipes_commandamento_edits = {
             member["_member_key"]: member["sugerido_ft"] for member in placed
         }
+        st.session_state.pop(ORDEM_APLICADA, None)
         st.rerun()
     if b2.button("Voltar ao mínimo aplicável", key="equipes_reset_commandamento"):
         st.session_state.equipes_commandamento_edits = {}
+        st.session_state.pop(ORDEM_APLICADA, None)
         st.rerun()
 
+    doctrine = placed
+    if launch_type == "Nariz":
+        st.button(
+            "Aplicar ordem", key="equipes_aplicar_ordem", type="primary",
+            on_click=_aplicar_ordem, args=(doctrine,),
+        )
+    current = st.session_state.get("equipes_commandamento_edits", {})
+    placed = _em_ordem_de_saida(doctrine, current, launch_type)
+    pending = _ordem_pendente(doctrine, placed, current, launch_type)
+    if pending:
+        st.info(
+            "Alturas de comandamento alteradas: clique em Aplicar ordem para que quem comanda "
+            "mais baixo saia primeiro."
+        )
     passages = {}
     for member in placed:
         passages.setdefault(member["passagem_atribuida"], []).append(member)
@@ -1985,6 +2125,9 @@ def _render_passages(placed, launch_type, exit_height, max_per_passage, interval
             st.error(
                 f"{number}ª passagem com {len(group)} saltadores, acima do máximo de {max_per_passage}."
             )
+        if any(member["ordem"] != member["ordem_doutrinaria"] for member in group):
+            st.caption("Ordem ajustada pela altura de comandamento; alturas iguais seguem a doutrina.")
+        too_many = alertas_da_sugestao(suggestion, summary[-1:]).get(number)
         header = st.columns(widths)
         for column, title in zip(header, [
             "Bloco", "Saída (s)", "Identificação", "Categoria", "Trabalho / velame",
@@ -1999,10 +2142,12 @@ def _render_passages(placed, launch_type, exit_height, max_per_passage, interval
             member_key = member["_member_key"]
             widget_key = _command_key(member_key)
             minimum = int(member["_minimum"])
-            value = int(edits.get(member_key, minimum))
+            value = _comandamento(member, edits)
             st.session_state[widget_key] = value
             is_below = value < minimum
-            container_key = f"cmd_{'abaixo' if is_below else 'ok'}_{number}_{member['ordem']}"
+            # a chave acompanha o saltador, nao a linha em que ele esta
+            saltador = hashlib.md5(repr(member_key).encode("utf-8")).hexdigest()[:10]
+            container_key = f"cmd_{'abaixo' if is_below else 'ok'}_{saltador}"
             exit_after = (member["bloco_numero"] - 1) * interval
             with st.container(key=container_key):
                 if is_below:
@@ -2037,9 +2182,11 @@ def _render_passages(placed, launch_type, exit_height, max_per_passage, interval
         if below:
             st.error("Comandamento ABAIXO DO MÍNIMO — corrija: " + "; ".join(below))
         alerts = _alertas_passagem(_valores_passagem(group, rows), launch_type, exit_height)
+        if too_many:
+            alerts.append(too_many)
         for alert in alerts:
             st.warning(f"{number}ª passagem — {alert}")
-        if not below and not alerts:
+        if not below and not alerts and not pending:
             st.success(
                 f"{number}ª passagem sem alertas nas regras configuradas; "
                 "confirme a doutrina e as restrições da ZL."

@@ -1,7 +1,7 @@
 import math
 import unicodedata
 
-from calc_dkva import CANOPY_CATALOG
+from calc_dkva import CANOPY_CATALOG, max_blocks, max_dispersion
 
 
 WORK_SCALE = [
@@ -165,6 +165,7 @@ def plan_passages(members, launch_type, base_ft, max_per_passage=None, passage_c
         numbered = []
         for position, member in enumerate(ordered, 1):
             label = str(member.get("bloco") or "").strip() or f"\0{position}"
+            label = (bool(member.get("tandem")), label)  # tandem nao sai junto com os demais
             number = numbers.setdefault(label, len(numbers) + 1)
             numbered.append({**member, "ordem": position, "bloco_numero": number,
                              "bloco": str(number)})
@@ -205,6 +206,81 @@ def check_launch_order(members, launch_type):
                 f"{higher['identificacao']}, contra a regra do tipo de lançamento."
             )
     return alerts
+
+
+def order_by_command(placed, command_height):
+    """Lancamento de nariz: em cada passagem, quem comanda mais baixo sai primeiro.
+
+    placed vem de plan_passages, ja na ordem doutrinaria, que desempata alturas
+    iguais. Tandem continua por ultimo. Quem divide um bloco continua saindo
+    junto, na vez do comandamento mais baixo do bloco. Ninguem muda de passagem.
+    """
+    passages = {}
+    for member in placed:
+        passages.setdefault(member["passagem_atribuida"], []).append(member)
+    result = []
+    for group in passages.values():
+        lowest = {}
+        for member in group:
+            block, height = member["bloco_numero"], command_height(member)
+            lowest[block] = min(height, lowest.get(block, height))
+        ordered = sorted(
+            group,
+            key=lambda m: (bool(m.get("tandem")), lowest[m["bloco_numero"]], m["bloco_numero"],
+                           command_height(m)),
+        )
+        numbers = {}
+        for position, member in enumerate(ordered, 1):
+            number = numbers.setdefault(member["bloco_numero"], len(numbers) + 1)
+            result.append({
+                **member, "ordem": position, "ordem_doutrinaria": member["ordem"],
+                "bloco_numero": number, "bloco": str(number),
+                "altura_ordem_ft": command_height(member),
+            })
+    return result
+
+
+CAUDA_MAXIMO = 16  # "equipe com mais de 16 saltadores nao e aconselhavel"
+
+
+def suggest_max_per_passage(members, launch_type, interval_s, aircraft_speed_ms, reach):
+    """Maior passagem em que todos ainda abrem ao alcance da area de pouso.
+
+    Modelo de apoio (dispersao maxima do DKVA), a validar pelo MSL. members traz
+    "identificacao", "velame" e "altura_comandamento_ft"; reach(modelo, altura)
+    devolve (velame aberto em m, margem de seguranca em m) ou levanta ValueError.
+    Vale o saltador de menor alcance, um saltador por bloco. Sem dado de qualquer
+    saltador, nao ha numero.
+    """
+    models = {item["team_label"]: item["model"] for item in CANOPY_CATALOG}
+    limit, missing, cache = None, {}, {}
+    for member in members:
+        model = models.get(member["velame"], member["velame"])
+        key = (model, int(member["altura_comandamento_ft"]))
+        try:
+            if key not in cache:
+                cache[key] = reach(*key)
+        except ValueError as exc:
+            missing.setdefault(str(exc), []).append(str(member["identificacao"]))
+            continue
+        va_m, margin_m = cache[key]
+        dispersion = max_dispersion(launch_type, va_m, margin_m)
+        if limit is None or dispersion < limit["dispersao_m"]:
+            limit = {
+                "limitante": str(member["identificacao"]), "velame": model, "altura_ft": key[1],
+                "va_m": va_m, "dispersao_m": dispersion,
+            }
+    if missing:
+        reason = "; ".join(f"{', '.join(names)}: {why}" for why, names in missing.items())
+        return {"maximo": None, "motivo": reason}
+    if limit is None:
+        return {"maximo": None, "motivo": "Nenhum saltador informado."}
+    blocks = max_blocks(limit["dispersao_m"], interval_s, aircraft_speed_ms)
+    if blocks is None:
+        return {"maximo": None, "motivo": "Informe um intervalo entre blocos maior que zero."}
+    if launch_type == "Cauda":
+        blocks = min(blocks, CAUDA_MAXIMO)
+    return {"maximo": blocks, "motivo": None, **limit}
 
 
 def validate_command_height_edits(members, exit_height_ft):

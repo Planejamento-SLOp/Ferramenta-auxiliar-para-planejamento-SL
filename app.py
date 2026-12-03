@@ -3150,7 +3150,7 @@ if aba_ativa == "Salto sobre o Alvo (DKVA)":
     )
 
 if aba_ativa == "Divisão das Equipes":
-    render_teams()
+    render_teams(media_circular_ponderada)
 
 if aba_ativa == "Ajuste de DAA":
     render_daa(consultar_terreno_e_pressao)

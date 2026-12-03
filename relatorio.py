@@ -11,7 +11,8 @@ import estado
 from camadas import CANOPY, FREE_FALL, justifications
 from camadas_ui import current_classification, study_profile
 from export_excel import Coluna, Secao, Tabela
-from planning_ui import SecaoIndisponivel, calcular_daa, calcular_dkva, calcular_equipes
+from planning_ui import (SecaoIndisponivel, alertas_da_sugestao, calcular_daa, calcular_dkva,
+                         calcular_equipes, sugerir_maximo, texto_da_sugestao)
 from ventos import DOG_LEG, FORECAST_ERROR
 
 PREFIXO = "PLANEJAMENTO SLOp — "
@@ -340,7 +341,19 @@ def divisao_das_equipes(ctx):
             "Resumo por passagem",
             [_coluna_equipe(n) for n in r["resumo"][0]], [list(l.values()) for l in r["resumo"]],
         ), parametros]
-        observacoes = r["alertas"]
+        observacoes = list(r["alertas"])
+        if r["ordem_pendente"]:
+            observacoes.append(
+                "ATENÇÃO: há alturas de comandamento ainda não aplicadas à ordem de saída."
+            )
+    sugestao = sugerir_maximo(
+        r["membros"], r["tipo"], r["intervalo"], r["aeronave"], ctx["direcao_ponderada"]
+    )
+    observacoes.append(texto_da_sugestao(sugestao, r["intervalo"], r["aeronave"]).replace("**", ""))
+    observacoes += [
+        f"{numero}ª passagem — {texto}"
+        for numero, texto in alertas_da_sugestao(sugestao, r["resumo"]).items()
+    ]
     return _secao(aba, titulo, tabelas, observacoes, aeronave=r["aeronave"],
                   lancamento=r["altura_saida"])
 
