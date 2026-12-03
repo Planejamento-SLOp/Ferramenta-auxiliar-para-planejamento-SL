@@ -60,7 +60,7 @@ def render_classification(profile, prefix):
     if not flagged and not result.alerts:
         st.caption("Nenhum Dog Leg ou erro de previsão detectado no perfil.")
     st.caption(
-        "Critério [A CONFIRMAR]: erro de previsão = uma camada que difere 90° ou mais da de baixo "
+        "Critério (confirmado em 2026-12-03): erro de previsão = uma camada que difere 90° ou mais da de baixo "
         "e da de cima; Dog Leg = mudança de 90° ou mais que se mantém em 2 ou mais camadas. "
         "A marca Dog Leg fica na primeira camada do trecho de cima."
     )

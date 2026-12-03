@@ -881,7 +881,7 @@ def render_dkva(create_base_map, location_search, terrain_lookup, weighted_direc
         st.warning(
             f"Dog Leg em {name}: {count} trechos. Resultante vetorial {total:.1f} m / "
             f"{azimuth:03.0f}° V. O mapa, o KMZ, as proas e o arrasto usam a resultante "
-            f"(velocidade exibida: média ponderada pela espessura, {speed:.1f} kt) [A CONFIRMAR]."
+            f"(velocidade exibida: média ponderada pela espessura, {speed:.1f} kt)."
         )
 
     st.markdown("#### Aeronave e processo")

@@ -53,7 +53,7 @@ class Classification:
 def classify_profile(profile, overrides=None):
     """profile: [(mb, altitude_ft, direcao)] do fim do vento de solo ao lancamento.
 
-    [A CONFIRMAR] Premissas do criterio:
+    Premissas do criterio (confirmadas pelo usuario em 2026-12-03):
     - erro de previsao: difere >= 90 graus da camada de baixo e da de cima, e
       essas duas diferem menos de 90 entre si;
     - Dog Leg: difere >= 90 da camada anterior, a camada seguinte tambem difere
@@ -128,7 +128,7 @@ def phase_legs(layers, bottom_ft, top_ft, classes, selected_mb=None):
 
     layers: [(mb, altitude_ft, direcao, velocidade)] da fase. O erro de previsao
     sai das medias, mas a altitude permanece no A (espessura do trecho).
-    [A CONFIRMAR] limite entre trechos = altitude do primeiro nivel do trecho de cima.
+    Confirmado em 2026-12-03: limite entre trechos = altitude do primeiro nivel do trecho de cima.
     """
     ordered = sorted(layers, key=lambda item: item[1])
     groups = []

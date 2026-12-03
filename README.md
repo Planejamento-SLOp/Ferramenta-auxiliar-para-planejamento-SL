@@ -76,12 +76,15 @@ O Community Cloud processará dados enviados pelo usuário e o webhook, se habil
 - Folder do Piloto: altura de lançamento, base mínima das nuvens e alternativa "Luz Verde sobre o PS".
 - Testes dos casos A–G: `python -m pytest -q tests/test_casos_camadas.py`.
 
-[A CONFIRMAR]
+Premissas confirmadas pelo usuário em 2026-12-03
 - Critério automático de Dog Leg/erro de previsão e limite entre trechos = primeiro nível do trecho de cima (o exemplo 02 HAHO do manual divide no último nível do trecho de baixo).
 - Com Dog Leg no DKVA, mapa, KMZ, proas e arrasto usam a resultante vetorial de cada fase.
 - No planejamento com perda no comandamento, o velame aberto termina em comandamento − perda (fase Comandamento mantida).
 - FS por trecho no HAHO: padrão 1 kft no de cima e FS − 1 no de baixo (manual, exemplo 02).
 - ZL AFONSOS: a altitude não está gravada no app; a regressão foi testada de 0 a 200 ft.
+- Equipes: o comandamento começa no mínimo aplicável; os alertas de ordem somem ao aplicar a sugestão automática.
+- Folder: a escolha da aeronave fica na tela só para o cálculo do 1' fora.
+- Planejamento: a direção de referência do velame aberto continua ponderada pela velocidade.
 
 Divergências não alteradas: DKVA calcula o velame por (Δh/Vv)(V−W)·0,75 e o manual (p. 102) por D = 25·V·A; a aba de Pontos de Controle usa arrasto de 150 m para o C-95 e o manual cita 300 m.
 
